@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shadojus-elevation-terrain"
+version = "1.0.0"
+description = "Zero-dependency elevation, profiles, slope and line of sight with offline global DEM and Terrarium support."
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [
+    {name = "shadojus"}
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Topic :: Scientific/Engineering :: GIS",
+]
+
+[project.scripts]
+shadojus-elevation = "shadojus_elevation_terrain.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["shadojus_elevation_terrain*"]
+
+[tool.setuptools.package-data]
+shadojus_elevation_terrain = [
+    "data/*.json",
+    "data/*.png"
+]

@@ -1,0 +1,394 @@
+// @shadojus/open-elevation-terrain — zero-dependency elevation, profiles, slope and
+// curvature/refraction-aware line of sight. Offline by default (bundled global grid);
+// `live: true` decodes AWS Terrain Tiles (Terrarium PNG) with the in-repo PNG decoder.
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  decodeTerrarium, tileFor, tileUrl, metersPerPixel, TILE_SIZE, MAX_ZOOM, TERRARIUM_URL,
+} from './terrarium.mjs';
+
+export * from './terrarium.mjs';
+
+export const VERSION = '1.0.0';
+export const EARTH_RADIUS_M = 6371000;
+export const DEFAULT_ZOOM = 12;
+export const DEFAULT_REFRACTION_K = 0.13;
+export const ALLOWED_HOSTS = ['s3.amazonaws.com'];
+export const ALLOWED_PATH_PREFIX = '/elevation-tiles-prod/terrarium/';
+
+const DATA_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'data');
+const RAD = Math.PI / 180;
+
+// ------------------------------------------------------------------ data ---
+let _seed, _sources, _grid;
+export function loadSeed() { return (_seed ??= JSON.parse(readFileSync(join(DATA_DIR, 'seed.json'), 'utf8'))); }
+export function loadSources() { return (_sources ??= JSON.parse(readFileSync(join(DATA_DIR, 'SOURCES.json'), 'utf8'))); }
+export const ATTRIBUTION = 'Terrain Tiles: Mapzen / AWS Open Data — SRTM (NASA/USGS), GMTED2010 (USGS/NGA), ETOPO1 (NOAA NCEI)';
+
+/** The bundled global DEM grid (Terrarium PNG decoded by our own decoder). */
+export function loadGrid() {
+  if (_grid) return _grid;
+  const meta = loadSeed().grid;
+  const { width, height, elevations } = decodeTerrarium(readFileSync(join(DATA_DIR, meta.file)));
+  if (width !== meta.width || height !== meta.height) throw new Error('dem.png does not match seed.json grid metadata');
+  return (_grid = { ...meta, elevations });
+}
+
+/** Bilinear sample of the cell-centred global grid (longitude wraps, latitude clamps). */
+export function gridElevation(lat, lng, grid = loadGrid()) {
+  const { width: W, height: H, resDeg: r, west, north, elevations: e } = grid;
+  const fx = (lng - west) / r - 0.5, fy = (north - lat) / r - 0.5;
+  const x0 = Math.floor(fx), y0 = Math.floor(fy), tx = fx - x0, ty = fy - y0;
+  const g = (i, j) => e[Math.max(0, Math.min(H - 1, j)) * W + (((i % W) + W) % W)];
+  return (g(x0, y0) * (1 - tx) + g(x0 + 1, y0) * tx) * (1 - ty) + (g(x0, y0 + 1) * (1 - tx) + g(x0 + 1, y0 + 1) * tx) * ty;
+}
+
+// --------------------------------------------------------------- geodesy ---
+/** Accepts [lat, lng], {lat, lng}, {lat, lon} or {latitude, longitude}. */
+export function toPoint(p) {
+  const lat = Array.isArray(p) ? p[0] : p?.lat ?? p?.latitude;
+  const lng = Array.isArray(p) ? p[1] : p?.lng ?? p?.lon ?? p?.longitude;
+  return validLatLng(Number(lat), Number(lng));
+}
+
+export function validLatLng(lat, lng) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    throw new RangeError('lat must be in -90..90 and lng in -180..180');
+  }
+  return { lat, lng };
+}
+
+export function haversineM(a, b) {
+  const dLat = (b.lat - a.lat) * RAD, dLng = (b.lng - a.lng) * RAD;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * RAD) * Math.cos(b.lat * RAD) * Math.sin(dLng / 2) ** 2;
+  return 2 * EARTH_RADIUS_M * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/** Point at fraction f (0..1) along the great circle a→b. */
+export function interpolateGreatCircle(a, b, f) {
+  const d = haversineM(a, b) / EARTH_RADIUS_M;
+  if (d < 1e-12) return { lat: a.lat, lng: a.lng };
+  const A = Math.sin((1 - f) * d) / Math.sin(d), B = Math.sin(f * d) / Math.sin(d);
+  const [la1, lo1, la2, lo2] = [a.lat * RAD, a.lng * RAD, b.lat * RAD, b.lng * RAD];
+  const x = A * Math.cos(la1) * Math.cos(lo1) + B * Math.cos(la2) * Math.cos(lo2);
+  const y = A * Math.cos(la1) * Math.sin(lo1) + B * Math.cos(la2) * Math.sin(lo2);
+  const z = A * Math.sin(la1) + B * Math.sin(la2);
+  return { lat: Math.atan2(z, Math.hypot(x, y)) / RAD, lng: Math.atan2(y, x) / RAD };
+}
+
+/** Destination from a start point given bearing (deg) and distance (m). */
+export function destination(p, bearingDeg, distM) {
+  const d = distM / EARTH_RADIUS_M, t = bearingDeg * RAD, la = p.lat * RAD, lo = p.lng * RAD;
+  const la2 = Math.asin(Math.sin(la) * Math.cos(d) + Math.cos(la) * Math.sin(d) * Math.cos(t));
+  const lo2 = lo + Math.atan2(Math.sin(t) * Math.sin(d) * Math.cos(la), Math.cos(d) - Math.sin(la) * Math.sin(la2));
+  return { lat: la2 / RAD, lng: ((lo2 / RAD + 540) % 360) - 180 };
+}
+
+/** Effective Earth radius for refraction coefficient k (R / (1 - k)). */
+export const effectiveRadius = (k = DEFAULT_REFRACTION_K, R = EARTH_RADIUS_M) => R / (1 - k);
+
+/** Distance (m) to the sea-level horizon from height h (m), with refraction k. */
+export function horizonDistanceM(h, k = DEFAULT_REFRACTION_K) {
+  const Re = effectiveRadius(k), hh = Math.max(0, h);
+  return Math.sqrt(2 * Re * hh + hh * hh);
+}
+
+/** Apparent drop (m) of a point d metres away below the observer's tangent plane. */
+export const curvatureDropM = (d, k = DEFAULT_REFRACTION_K) => (d * d) / (2 * effectiveRadius(k));
+
+// ------------------------------------------------------- tile cache (SQL) ---
+/**
+ * Two-level cache: an in-memory LRU of decoded tiles plus an optional node:sqlite
+ * store of raw tile PNGs and point lookups. With `path` set, cached tiles keep
+ * working offline on later runs.
+ */
+export class TileCache {
+  constructor({ path = null, maxMemoryTiles = 64 } = {}) {
+    this.mem = new Map();
+    this.maxMemoryTiles = maxMemoryTiles;
+    this.hits = 0; this.misses = 0;
+    this.db = null;
+    if (path) {
+      const sqlite = process.getBuiltinModule?.('node:sqlite');
+      if (!sqlite) throw new Error('node:sqlite is unavailable (Node >= 22.5 required)');
+      this.db = new sqlite.DatabaseSync(path);
+      this.db.exec(`PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS tiles (z INTEGER, x INTEGER, y INTEGER, png BLOB NOT NULL, fetched_at INTEGER NOT NULL, PRIMARY KEY (z, x, y));
+        CREATE TABLE IF NOT EXISTS points (lat REAL, lng REAL, zoom INTEGER, elevation_m REAL NOT NULL, fetched_at INTEGER NOT NULL, PRIMARY KEY (lat, lng, zoom));`);
+      this._getTile = this.db.prepare('SELECT png FROM tiles WHERE z = ? AND x = ? AND y = ?');
+      this._putTile = this.db.prepare('INSERT OR REPLACE INTO tiles (z, x, y, png, fetched_at) VALUES (?, ?, ?, ?, ?)');
+      this._getPoint = this.db.prepare('SELECT elevation_m FROM points WHERE lat = ? AND lng = ? AND zoom = ?');
+      this._putPoint = this.db.prepare('INSERT OR REPLACE INTO points (lat, lng, zoom, elevation_m, fetched_at) VALUES (?, ?, ?, ?, ?)');
+    }
+  }
+  _remember(key, tile) {
+    this.mem.delete(key); this.mem.set(key, tile);
+    while (this.mem.size > this.maxMemoryTiles) this.mem.delete(this.mem.keys().next().value);
+    return tile;
+  }
+  /** Decoded tile from memory or SQLite, or null. */
+  getTile(z, x, y) {
+    const key = `${z}/${x}/${y}`;
+    const m = this.mem.get(key);
+    if (m) { this.hits++; return this._remember(key, m); }
+    const row = this._getTile?.get(z, x, y);
+    if (row) { this.hits++; return this._remember(key, decodeTerrarium(Buffer.from(row.png))); }
+    this.misses++;
+    return null;
+  }
+  putTile(z, x, y, png) {
+    const tile = decodeTerrarium(png);
+    this._putTile?.run(z, x, y, png, Date.now());
+    return this._remember(`${z}/${x}/${y}`, tile);
+  }
+  getPoint(lat, lng, zoom) { return this._getPoint?.get(+lat.toFixed(6), +lng.toFixed(6), zoom)?.elevation_m ?? null; }
+  putPoint(lat, lng, zoom, m) { this._putPoint?.run(+lat.toFixed(6), +lng.toFixed(6), zoom, m, Date.now()); }
+  stats() {
+    const c = (t) => this.db?.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n ?? 0;
+    return { memoryTiles: this.mem.size, sqliteTiles: c('tiles'), sqlitePoints: c('points'), hits: this.hits, misses: this.misses, persistent: !!this.db };
+  }
+  close() { this.db?.close(); this.db = null; this._getTile = this._putTile = this._getPoint = this._putPoint = null; }
+}
+
+const defaultCache = new TileCache();
+const inflight = new Map();
+
+/** Only the AWS Terrain Tiles Terrarium bucket may be contacted. */
+export function assertAllowedUrl(u) {
+  const url = new URL(u);
+  if (url.protocol !== 'https:' || !ALLOWED_HOSTS.includes(url.hostname) || !url.pathname.startsWith(ALLOWED_PATH_PREFIX)) {
+    throw new Error(`blocked upstream URL: ${url.origin}${url.pathname}`);
+  }
+  return url;
+}
+
+/** Fetch + decode one Terrarium tile (deduplicated, cached). */
+export async function fetchTile(z, x, y, { fetchImpl = globalThis.fetch, cache = defaultCache, timeoutMs = 15_000, retries = 2 } = {}) {
+  const hit = cache.getTile(z, x, y);
+  if (hit) return hit;
+  const key = `${z}/${x}/${y}`;
+  if (inflight.has(key)) return inflight.get(key);
+  const p = (async () => {
+    const url = assertAllowedUrl(tileUrl(z, x, y, TERRARIUM_URL));
+    let res;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        res = await fetchImpl(url.href, { signal: AbortSignal.timeout(timeoutMs), headers: { 'User-Agent': `open-elevation-terrain/${VERSION}` } });
+        if (res.status >= 500 && attempt < retries) continue;
+        break;
+      } catch (e) {
+        if (attempt >= retries) throw new Error(`Terrain tile ${key}: ${e.message}`);
+      }
+    }
+    if (!res.ok) throw new Error(`Terrain tile ${key}: HTTP ${res.status}`);
+    const png = Buffer.from(await res.arrayBuffer());
+    if (png.length > 4 * 1024 * 1024) throw new Error(`Terrain tile ${key}: response too large`);
+    return cache.putTile(z, x, y, png);
+  })();
+  inflight.set(key, p);
+  try { return await p; } finally { inflight.delete(key); }
+}
+
+function sampleTile(tile, px, py) {
+  const W = tile.width, H = tile.height, e = tile.elevations;
+  const fx = Math.max(0, Math.min(W - 1, px - 0.5)), fy = Math.max(0, Math.min(H - 1, py - 0.5));
+  const x0 = Math.min(W - 2, Math.floor(fx)), y0 = Math.min(H - 2, Math.floor(fy)), tx = fx - x0, ty = fy - y0;
+  const g = (i, j) => e[j * W + i];
+  return (g(x0, y0) * (1 - tx) + g(x0 + 1, y0) * tx) * (1 - ty) + (g(x0, y0 + 1) * (1 - tx) + g(x0 + 1, y0 + 1) * tx) * ty;
+}
+
+const clampZoom = (z) => Math.max(0, Math.min(MAX_ZOOM, Math.trunc(Number.isFinite(+z) ? +z : DEFAULT_ZOOM)));
+
+// ------------------------------------------------------------ public API ---
+/**
+ * Elevation (m above mean sea level; negative for bathymetry) at a point.
+ * @param {number} lat @param {number} lng
+ * @param {{ live?: boolean, zoom?: number, fetchImpl?: typeof fetch, cache?: TileCache }} [opts]
+ */
+export async function getElevation(lat, lng, { live = false, zoom = DEFAULT_ZOOM, fetchImpl, cache = defaultCache } = {}) {
+  ({ lat, lng } = validLatLng(Number(lat), Number(lng)));
+  const z = clampZoom(zoom);
+  const t = tileFor(lat, lng, z);
+  if (live || cache.getTile(z, t.x, t.y)) {
+    const pointHit = cache.getPoint(lat, lng, z);
+    if (pointHit !== null && !live) return { lat, lng, elevationM: round1(pointHit), source: 'cache', zoom: z, resolutionM: round1(metersPerPixel(lat, z)), attribution: ATTRIBUTION };
+    const tile = live ? await fetchTile(z, t.x, t.y, { fetchImpl, cache }) : cache.getTile(z, t.x, t.y);
+    const m = sampleTile(tile, t.px, t.py);
+    cache.putPoint(lat, lng, z, m);
+    return { lat, lng, elevationM: round1(m), source: live ? 'terrarium' : 'cache', zoom: z, tile: { z, x: t.x, y: t.y }, resolutionM: round1(metersPerPixel(lat, z)), attribution: ATTRIBUTION };
+  }
+  const grid = loadGrid();
+  return { lat, lng, elevationM: round1(gridElevation(lat, lng, grid)), source: 'grid', zoom: null, resolutionM: Math.round(grid.resDeg * 111320), attribution: ATTRIBUTION };
+}
+
+const round1 = (v) => Math.round(v * 10) / 10;
+const round2 = (v) => Math.round(v * 100) / 100;
+
+async function elevations(points, opts) {
+  const out = [];
+  // Sequential per tile keeps live fetches deduplicated and polite.
+  for (const p of points) out.push(await getElevation(p.lat, p.lng, opts));
+  return out;
+}
+
+/** Evenly spaced samples (by distance) along a great-circle polyline. */
+export function samplePolyline(points, samples) {
+  const pts = points.map(toPoint);
+  if (pts.length < 2) throw new RangeError('at least two points are required');
+  const n = Math.max(2, Math.min(1024, Math.trunc(samples)));
+  const seg = [0];
+  for (let i = 1; i < pts.length; i++) seg.push(seg[i - 1] + haversineM(pts[i - 1], pts[i]));
+  const total = seg.at(-1);
+  const out = [];
+  for (let s = 0; s < n; s++) {
+    const d = (total * s) / (n - 1);
+    let i = 1;
+    while (i < pts.length - 1 && seg[i] < d) i++;
+    const len = seg[i] - seg[i - 1];
+    const f = len > 0 ? Math.min(1, Math.max(0, (d - seg[i - 1]) / len)) : 0;
+    out.push({ ...interpolateGreatCircle(pts[i - 1], pts[i], f), distanceM: d });
+  }
+  return { samples: out, totalM: total };
+}
+
+/**
+ * Elevation profile along a polyline: distance, cumulative gain/loss, min/max and grade %.
+ * @param {Array} points [[lat,lng], ...] or [{lat,lng}, ...]
+ */
+export async function elevationProfile(points, { samples = 32, live = false, zoom, fetchImpl, cache } = {}) {
+  if (!Array.isArray(points)) throw new TypeError('points must be an array');
+  const { samples: path, totalM } = samplePolyline(points, samples);
+  const els = await elevations(path, { live, zoom, fetchImpl, cache });
+  let gain = 0, loss = 0, maxGrade = 0;
+  const rows = path.map((p, i) => {
+    const e = els[i].elevationM;
+    let gradePct = 0;
+    if (i > 0) {
+      const dz = e - els[i - 1].elevationM, dx = p.distanceM - path[i - 1].distanceM;
+      if (dz > 0) gain += dz; else loss -= dz;
+      gradePct = dx > 0 ? (dz / dx) * 100 : 0;
+      maxGrade = Math.max(maxGrade, Math.abs(gradePct));
+    }
+    return { lat: +p.lat.toFixed(6), lng: +p.lng.toFixed(6), distanceM: round1(p.distanceM), elevationM: e, gradePct: round2(gradePct) };
+  });
+  const zs = rows.map((r) => r.elevationM);
+  return {
+    distanceM: round1(totalM), distanceKm: Math.round(totalM) / 1000,
+    gainM: round1(gain), lossM: round1(loss),
+    minM: Math.min(...zs), maxM: Math.max(...zs), startM: zs[0], endM: zs.at(-1),
+    avgGradePct: totalM > 0 ? round2(((zs.at(-1) - zs[0]) / totalM) * 100) : 0,
+    maxGradePct: round2(maxGrade),
+    source: els[0].source, attribution: ATTRIBUTION,
+    samples: rows,
+  };
+}
+
+const CARDINALS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+export const cardinal = (deg) => (deg === null ? null : CARDINALS[Math.round(deg / 22.5) % 16]);
+
+/**
+ * Horn (1981) 3×3 slope and aspect. Aspect is the compass bearing the slope faces
+ * (direction of steepest descent), null on flat ground.
+ */
+export function hornSlope(z, spacingM) {
+  const [a, b, c, d, , f, g, h, i] = z; // row-major, north row first
+  const dzdx = ((c + 2 * f + i) - (a + 2 * d + g)) / (8 * spacingM); // + = rises eastward
+  const dzdy = ((a + 2 * b + c) - (g + 2 * h + i)) / (8 * spacingM); // + = rises northward
+  const grad = Math.hypot(dzdx, dzdy);
+  const slopeDeg = Math.atan(grad) / RAD;
+  const aspectDeg = grad < 1e-9 ? null : ((Math.atan2(-dzdx, -dzdy) / RAD) + 360) % 360;
+  return { slopeDeg, slopePct: grad * 100, aspectDeg, dzdx, dzdy };
+}
+
+export async function terrainSlope(lat, lng, { live = false, zoom = DEFAULT_ZOOM, spacingM, fetchImpl, cache } = {}) {
+  ({ lat, lng } = validLatLng(Number(lat), Number(lng)));
+  const z = clampZoom(zoom);
+  const probe = await getElevation(lat, lng, { live, zoom: z, fetchImpl, cache });
+  const s = spacingM ?? (probe.source === 'grid' ? loadGrid().resDeg * 111320 : Math.max(10, metersPerPixel(lat, z)));
+  const dLat = (s / EARTH_RADIUS_M) / RAD;
+  const dLng = dLat / Math.max(1e-6, Math.cos(lat * RAD));
+  const pts = [];
+  for (const dy of [1, 0, -1]) for (const dx of [-1, 0, 1]) pts.push({ lat: Math.max(-90, Math.min(90, lat + dy * dLat)), lng: ((lng + dx * dLng + 540) % 360) - 180 });
+  const els = await elevations(pts, { live, zoom: z, fetchImpl, cache });
+  const r = hornSlope(els.map((e) => e.elevationM), s);
+  return {
+    lat, lng, elevationM: els[4].elevationM,
+    slopeDeg: round2(r.slopeDeg), slopePct: round2(r.slopePct),
+    aspectDeg: r.aspectDeg === null ? null : round1(r.aspectDeg), aspectCardinal: cardinal(r.aspectDeg),
+    spacingM: round1(s), source: probe.source, attribution: ATTRIBUTION,
+  };
+}
+
+/**
+ * Line of sight between two points over terrain, accounting for Earth curvature
+ * (R = 6 371 000 m) and atmospheric refraction (effective radius R / (1 − k)).
+ * Terrain at distance d along a path of length D is raised by d·(D − d) / (2·Re)
+ * relative to the straight chord between the two eye points.
+ * With `seaSurface` (default true) negative ground (bathymetry) is treated as the
+ * 0 m sea surface, since sightlines travel over water, not along the sea floor.
+ */
+export async function lineOfSight(observer, target, {
+  observerHeightM = 2, targetHeightM = 2, refractionK = DEFAULT_REFRACTION_K, samples = 48,
+  live = false, zoom, fetchImpl, cache, observerElevationM, targetElevationM, elevations: given, seaSurface = true,
+} = {}) {
+  const o = toPoint(observer), t = toPoint(target);
+  if (!(refractionK >= 0 && refractionK < 1)) throw new RangeError('refractionK must be in [0, 1)');
+  const { samples: path, totalM: D } = samplePolyline([o, t], samples);
+  const els = Array.isArray(given) && given.length === path.length
+    ? given.map((e) => ({ elevationM: Number(e), source: 'given' }))
+    : await elevations(path, { live, zoom, fetchImpl, cache });
+  const ground = els.map((e) => (seaSurface ? Math.max(0, e.elevationM) : e.elevationM));
+  if (Number.isFinite(observerElevationM)) ground[0] = observerElevationM;
+  if (Number.isFinite(targetElevationM)) ground[ground.length - 1] = targetElevationM;
+  const Re = effectiveRadius(refractionK);
+  const eyeO = ground[0] + observerHeightM, eyeT = ground.at(-1) + targetHeightM;
+  let maxObs = -Infinity, blockedAt = null;
+  const profile = path.map((p, i) => {
+    const d = p.distanceM;
+    const bulge = D > 0 ? (d * (D - d)) / (2 * Re) : 0;
+    const sight = D > 0 ? eyeO + ((eyeT - eyeO) * d) / D : eyeO;
+    const clearance = sight - (ground[i] + bulge);
+    if (i > 0 && i < path.length - 1) {
+      if (-clearance > maxObs) maxObs = -clearance;
+      if (clearance < 0 && !blockedAt) blockedAt = { distanceKm: Math.round(d) / 1000, lat: +p.lat.toFixed(6), lng: +p.lng.toFixed(6), elevationM: ground[i] };
+    }
+    return { distanceKm: Math.round(d) / 1000, lat: +p.lat.toFixed(6), lng: +p.lng.toFixed(6), elevationM: round1(ground[i]), curvatureM: round2(bulge), sightlineM: round1(sight), clearanceM: round1(clearance) };
+  });
+  if (maxObs === -Infinity) maxObs = 0;
+  return {
+    visible: maxObs <= 0,
+    maxObstructionM: round1(maxObs),
+    horizonKm: Math.round(horizonDistanceM(eyeO, refractionK)) / 1000,
+    distanceKm: Math.round(D) / 1000,
+    observer: { ...o, groundM: round1(ground[0]), eyeM: round1(eyeO) },
+    target: { ...t, groundM: round1(ground.at(-1)), eyeM: round1(eyeT) },
+    refractionK, effectiveRadiusM: Math.round(Re),
+    totalCurvatureDropM: round1(curvatureDropM(D, refractionK)),
+    blockedAt,
+    source: els[0].source, attribution: ATTRIBUTION,
+    profile,
+  };
+}
+
+// -------------------------------------------------------------- landmarks ---
+export function listLandmarks({ q = '', kind, country, limit = 200 } = {}) {
+  const needle = String(q).toLowerCase();
+  return loadSeed().landmarks
+    .filter((l) => (!kind || l.kind === kind) && (!country || l.country === String(country).toUpperCase())
+      && (!needle || l.id.includes(needle) || l.name.toLowerCase().includes(needle)))
+    .slice(0, Math.max(1, Math.min(500, limit)));
+}
+
+export function getLandmark(id) { return loadSeed().landmarks.find((l) => l.id === id) ?? null; }
+
+export function nearestLandmarks(lat, lng, { limit = 5 } = {}) {
+  const p = validLatLng(Number(lat), Number(lng));
+  return loadSeed().landmarks
+    .map((l) => ({ ...l, distanceKm: Math.round(haversineM(p, l)) / 1000 }))
+    .sort((a, b) => a.distanceKm - b.distanceKm)
+    .slice(0, Math.max(1, Math.min(100, limit)));
+}
+
+export const LANDMARK_KINDS = ['peak', 'volcano', 'city', 'lake', 'depression', 'ocean', 'landmark'];
+export { TILE_SIZE };

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Terrain Cross-Section &amp; Line-of-Sight Visualizer</title>
+<meta name="description" content="Dark-instrument terrain cross-section and line-of-sight visualizer with Earth curvature and atmospheric refraction, using live AWS Terrain Tiles.">
+<meta name="theme-color" content="#07090E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#profile">Skip to profile</a>
+<header>
+  <h1><span class="dot"></span>TERRAIN<span class="dim">/</span>LOS <small>cross-section &amp; line-of-sight instrument</small></h1>
+  <span id="badge" class="badge" role="status" aria-live="polite">LIVE TILES</span>
+</header>
+
+<main>
+  <section class="panel" aria-label="World map">
+    <div class="ph"><span>MAP · click A then B · wheel zoom · drag pan</span><span id="mapinfo" class="mono">—</span></div>
+    <div class="mapwrap">
+      <canvas id="map" tabindex="0" aria-label="World elevation map. Click to place points A and B. Arrow keys pan, plus and minus zoom."></canvas>
+      <div id="tip" class="tip" hidden></div>
+      <div class="zoombtns"><button id="zin" aria-label="Zoom in">+</button><button id="zout" aria-label="Zoom out">−</button><button id="zreset" aria-label="Reset view">⌂</button></div>
+    </div>
+  </section>
+
+  <section class="panel ctrl" aria-label="Controls">
+    <div class="ph"><span>POINTS</span></div>
+    <div class="pts">
+      <fieldset><legend><b class="a">A</b> observer</legend>
+        <label>lat <input id="alat" type="number" step="any" min="-90" max="90" inputmode="decimal"></label>
+        <label>lng <input id="alng" type="number" step="any" min="-180" max="180" inputmode="decimal"></label>
+        <label>height m <input id="ah" type="number" step="any" min="0" value="2"></label>
+      </fieldset>
+      <fieldset><legend><b class="b">B</b> target</legend>
+        <label>lat <input id="blat" type="number" step="any" min="-90" max="90" inputmode="decimal"></label>
+        <label>lng <input id="blng" type="number" step="any" min="-180" max="180" inputmode="decimal"></label>
+        <label>height m <input id="bh" type="number" step="any" min="0" value="2"></label>
+      </fieldset>
+    </div>
+    <label class="row">preset
+      <select id="preset"><option value="">— choose —</option></select>
+    </label>
+    <div class="ph"><span>MODEL</span></div>
+    <label class="row chk"><input id="curv" type="checkbox" checked> Earth curvature</label>
+    <label class="row">refraction k <output id="kout" class="mono">0.13</output>
+      <input id="k" type="range" min="0" max="0.25" step="0.01" value="0.13"></label>
+    <label class="row">samples <output id="nout" class="mono">200</output>
+      <input id="n" type="range" min="32" max="512" step="8" value="200"></label>
+    <div class="ph"><span>READOUT</span><span id="status" class="mono verdict">—</span></div>
+    <dl id="readout" class="readout"></dl>
+  </section>
+
+  <section id="profile" class="panel wide" aria-label="Cross-section profile">
+    <div class="ph"><span>CROSS-SECTION · <span class="cy">terrain</span> · <span class="am">sightline</span> · <span class="rd">obstruction</span></span><span id="cursor" class="mono">hover / ←→ to probe</span></div>
+    <svg id="svg" viewBox="0 0 1000 340" preserveAspectRatio="none" tabindex="0" role="img" aria-label="Terrain cross-section between A and B with line of sight"></svg>
+    <p id="sr" class="sr" aria-live="polite"></p>
+  </section>
+</main>
+
+<footer>
+  <p>Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Mapzen / AWS Terrain Tiles</a> — SRTM (NASA/USGS), GMTED2010 (USGS/NGA), ETOPO1 (NOAA NCEI). Offline fallback: bundled 1° grid. Sightline: straight ray, R = 6371 km, effective radius R/(1−k).
+  · <a href="https://github.com/shadojus/open-elevation-terrain">source on GitHub</a></p>
+</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

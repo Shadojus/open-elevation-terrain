@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "sources": [
+    {
+      "id": "aws-terrain-tiles",
+      "name": "Terrain Tiles on AWS (Mapzen Terrarium encoding)",
+      "url": "https://registry.opendata.aws/terrain-tiles/",
+      "endpoint": "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png",
+      "allowedHosts": ["s3.amazonaws.com"],
+      "allowedPathPrefix": "/elevation-tiles-prod/terrarium/",
+      "format": "PNG 256x256 RGB, elevation_m = (R*256 + G + B/256) - 32768",
+      "projection": "EPSG:3857 (Web Mercator, slippy-map z/x/y)",
+      "zoomRange": [0, 15],
+      "license": "Mixed open licences; attribution required (see https://github.com/tilezen/joerd/blob/master/docs/attribution.md)",
+      "attribution": "Terrain Tiles: Mapzen / AWS Open Data. Contains SRTM (NASA/USGS), GMTED2010 (USGS/NGA), ETOPO1 (NOAA NCEI), NED/3DEP (USGS), ETOPO/GEBCO bathymetry, EU-DEM (Copernicus), Canada CDEM, Mexico INEGI, Australia DEM (Geoscience Australia), Norway Kartverket, UK LiDAR (Environment Agency) — per the Tilezen joerd attribution list.",
+      "auth": "none"
+    },
+    {
+      "id": "srtm",
+      "name": "Shuttle Radar Topography Mission (SRTM)",
+      "url": "https://www.earthdata.nasa.gov/data/instruments/srtm",
+      "license": "Public domain (US Government work)",
+      "attribution": "SRTM: NASA / USGS / NGA",
+      "role": "Primary land elevation between 60°N and 56°S inside Terrain Tiles"
+    },
+    {
+      "id": "gmted2010",
+      "name": "Global Multi-resolution Terrain Elevation Data 2010 (GMTED2010)",
+      "url": "https://www.usgs.gov/coastal-changes-and-impacts/gmted2010",
+      "license": "Public domain (US Government work)",
+      "attribution": "GMTED2010: USGS / NGA",
+      "role": "Low-zoom global land elevation inside Terrain Tiles"
+    },
+    {
+      "id": "etopo1",
+      "name": "ETOPO1 Global Relief Model",
+      "url": "https://www.ncei.noaa.gov/products/etopo-global-relief-model",
+      "license": "Public domain (US Government work)",
+      "attribution": "ETOPO1: NOAA National Centers for Environmental Information",
+      "role": "Ocean bathymetry and polar fill inside Terrain Tiles"
+    },
+    {
+      "id": "landmark-reference",
+      "name": "Published landmark elevations",
+      "license": "Facts (not copyrightable); compiled for this project under MIT",
+      "attribution": "Summit / surface / depth figures as commonly published by national mapping agencies; values are reference figures, not survey-grade",
+      "role": "elevationM field of data/seed.json landmarks"
+    }
+  ]
+}

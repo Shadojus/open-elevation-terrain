@@ -1,0 +1,188 @@
+"""Command-line interface for shadojus-elevation-terrain."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import List, Optional
+
+from .terrain import (
+    DEFAULT_REFRACTION_K,
+    DEFAULT_ZOOM,
+    elevation_profile,
+    get_elevation,
+    get_landmark,
+    line_of_sight,
+    list_landmarks,
+    nearest_landmarks,
+    terrain_slope,
+)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="shadojus-elevation",
+        description="Zero-dependency global elevation, profiles, slope, and line of sight.",
+    )
+    subparsers = parser.add_subparsers(dest="command", help="Sub-command to run")
+
+    # elevation
+    p_elev = subparsers.add_parser("elevation", help="Get elevation at a coordinate")
+    p_elev.add_argument("lat", type=float, help="Latitude (-90..90)")
+    p_elev.add_argument("lng", type=float, help="Longitude (-180..180)")
+    p_elev.add_argument("--live", action="store_true", help="Fetch AWS Terrarium tile live")
+    p_elev.add_argument("--zoom", type=int, default=DEFAULT_ZOOM, help=f"Zoom level (default {DEFAULT_ZOOM})")
+    p_elev.add_argument("--json", action="store_true", help="Output JSON")
+
+    # profile
+    p_prof = subparsers.add_parser("profile", help="Elevation profile along a polyline")
+    p_prof.add_argument(
+        "coords",
+        nargs="+",
+        type=float,
+        help="Coordinates as lat1 lng1 lat2 lng2 [lat3 lng3 ...]",
+    )
+    p_prof.add_argument("--samples", type=int, default=32, help="Number of samples (default 32)")
+    p_prof.add_argument("--live", action="store_true", help="Fetch AWS Terrarium tile live")
+    p_prof.add_argument("--zoom", type=int, default=DEFAULT_ZOOM, help="Zoom level")
+    p_prof.add_argument("--json", action="store_true", help="Output JSON")
+
+    # slope
+    p_slope = subparsers.add_parser("slope", help="Horn slope and aspect at a coordinate")
+    p_slope.add_argument("lat", type=float, help="Latitude (-90..90)")
+    p_slope.add_argument("lng", type=float, help="Longitude (-180..180)")
+    p_slope.add_argument("--spacing", "--spacing-m", dest="spacing_m", type=float, default=None, help="Sample spacing in metres")
+    p_slope.add_argument("--live", action="store_true", help="Fetch AWS Terrarium tile live")
+    p_slope.add_argument("--zoom", type=int, default=DEFAULT_ZOOM, help="Zoom level")
+    p_slope.add_argument("--json", action="store_true", help="Output JSON")
+
+    # los
+    p_los = subparsers.add_parser("los", help="Line of sight between observer and target")
+    p_los.add_argument("lat1", type=float, help="Observer latitude")
+    p_los.add_argument("lng1", type=float, help="Observer longitude")
+    p_los.add_argument("lat2", type=float, help="Target latitude")
+    p_los.add_argument("lng2", type=float, help="Target longitude")
+    p_los.add_argument("--obs-height", type=float, default=2.0, help="Observer height in metres (default 2.0)")
+    p_los.add_argument("--target-height", type=float, default=2.0, help="Target height in metres (default 2.0)")
+    p_los.add_argument("--refraction-k", type=float, default=DEFAULT_REFRACTION_K, help="Refraction coefficient k (default 0.13)")
+    p_los.add_argument("--samples", type=int, default=48, help="Sample count (default 48)")
+    p_los.add_argument("--no-sea-surface", action="store_true", help="Do not clamp negative elevation to sea surface (0m)")
+    p_los.add_argument("--live", action="store_true", help="Fetch AWS Terrarium tile live")
+    p_los.add_argument("--zoom", type=int, default=DEFAULT_ZOOM, help="Zoom level")
+    p_los.add_argument("--json", action="store_true", help="Output JSON")
+
+    # landmarks
+    p_land = subparsers.add_parser("landmarks", help="Search or query bundled landmarks")
+    p_land.add_argument("-q", "--query", default="", help="Search query string")
+    p_land.add_argument("--kind", default=None, help="Landmark kind (peak, city, volcano, etc.)")
+    p_land.add_argument("--country", default=None, help="Country code (e.g. NP, US)")
+    p_land.add_argument("--near", nargs=2, type=float, metavar=("LAT", "LNG"), help="Find landmarks nearest to lat lng")
+    p_land.add_argument("--id", default=None, help="Get landmark by ID")
+    p_land.add_argument("--limit", type=int, default=20, help="Max results (default 20)")
+    p_land.add_argument("--json", action="store_true", help="Output JSON")
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if not args.command:
+        parser.print_help()
+        return 0
+
+    if args.command == "elevation":
+        res = get_elevation(args.lat, args.lng, live=args.live, zoom=args.zoom)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Coordinates: {res['lat']}, {res['lng']}")
+            print(f"Elevation:   {res['elevation_m']} m")
+            print(f"Source:      {res['source']} (resolution ~{res['resolution_m']} m)")
+            print(f"Attribution: {res['attribution']}")
+
+    elif args.command == "profile":
+        coords = args.coords
+        if len(coords) < 4 or len(coords) % 2 != 0:
+            print("Error: coordinates must be pairs of lat and lng (at least 2 points)", file=sys.stderr)
+            return 1
+        pts = [(coords[i], coords[i + 1]) for i in range(0, len(coords), 2)]
+        res = elevation_profile(pts, samples=args.samples, live=args.live, zoom=args.zoom)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Distance:     {res['distance_km']} km ({res['distance_m']} m)")
+            print(f"Elevation:    min {res['min_m']} m, max {res['max_m']} m (start {res['start_m']} m, end {res['end_m']} m)")
+            print(f"Gain / Loss:  +{res['gain_m']} m / -{res['loss_m']} m")
+            print(f"Grades:       avg {res['avg_grade_pct']}%, max {res['max_grade_pct']}%")
+            print(f"Samples:      {len(res['samples'])} points")
+
+    elif args.command == "slope":
+        res = terrain_slope(args.lat, args.lng, live=args.live, zoom=args.zoom, spacing_m=args.spacing_m)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Coordinates:  {res['lat']}, {res['lng']}")
+            print(f"Elevation:    {res['elevation_m']} m")
+            print(f"Slope:        {res['slope_deg']} deg ({res['slope_pct']}%)")
+            print(f"Aspect:       {res['aspect_deg']} deg ({res['aspect_cardinal']})")
+            print(f"Spacing:      {res['spacing_m']} m ({res['source']})")
+
+    elif args.command == "los":
+        obs = (args.lat1, args.lng1)
+        tgt = (args.lat2, args.lng2)
+        res = line_of_sight(
+            obs,
+            tgt,
+            observer_height_m=args.obs_height,
+            target_height_m=args.target_height,
+            refraction_k=args.refraction_k,
+            samples=args.samples,
+            sea_surface=not args.no_sea_surface,
+            live=args.live,
+            zoom=args.zoom,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            status = "VISIBLE" if res["visible"] else "BLOCKED"
+            print(f"Line of Sight: {status}")
+            print(f"Distance:      {res['distance_km']} km (horizon: {res['horizon_km']} km)")
+            print(f"Obstruction:   {res['max_obstruction_m']} m")
+            if res["blocked_at"]:
+                b = res["blocked_at"]
+                print(f"Blocked at:    {b['distance_km']} km ({b['lat']}, {b['lng']} at {b['elevation_m']} m)")
+            print(f"Refraction k:  {res['refraction_k']} (effective radius: {res['effective_radius_m']} m)")
+
+    elif args.command == "landmarks":
+        if args.id:
+            res = get_landmark(args.id)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            elif res:
+                print(f"{res['name']} ({res['id']}): {res['kind']}, {res['country']}, elev {res['elevation_m']} m, coords: {res['lat']}, {res['lng']}")
+            else:
+                print(f"Landmark not found: {args.id}", file=sys.stderr)
+                return 1
+        elif args.near:
+            res = nearest_landmarks(args.near[0], args.near[1], limit=args.limit)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                for l in res:
+                    print(f"{l['name']} ({l['id']}): {l['distance_km']} km away, {l['kind']}, elev {l['elevation_m']} m")
+        else:
+            res = list_landmarks(q=args.query, kind=args.kind, country=args.country, limit=args.limit)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                for l in res:
+                    print(f"{l['name']} ({l['id']}): {l['kind']}, {l['country']}, elev {l['elevation_m']} m")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

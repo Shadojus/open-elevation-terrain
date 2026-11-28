@@ -1,0 +1,52 @@
+{
+  "name": "@shadojus/open-elevation-terrain",
+  "version": "1.0.0",
+  "description": "Zero-dependency global elevation, elevation profiles, terrain slope/aspect and Earth-curvature + refraction aware line of sight. Pure-Node Terrarium PNG decoder for AWS Terrain Tiles, offline 1° grid, node:sqlite tile cache, REST, CLI and MCP.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "bin": {
+    "open-elevation-terrain": "./src/cli.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    },
+    "./terrarium": "./src/terrarium.mjs",
+    "./server": "./src/server.mjs",
+    "./mcp": "./src/mcp.mjs"
+  },
+  "types": "./src/index.d.ts",
+  "files": [
+    "src/",
+    "data/",
+    "tools/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "start": "node ./src/cli.mjs serve",
+    "mcp": "node ./src/cli.mjs --mcp",
+    "build:data": "node ./tools/build-data.mjs",
+    "check:data": "node ./tools/build-data.mjs --check"
+  },
+  "keywords": [
+    "elevation",
+    "dem",
+    "terrain",
+    "terrarium",
+    "srtm",
+    "line-of-sight",
+    "viewshed",
+    "slope",
+    "elevation-profile",
+    "png-decoder",
+    "zero-dependency",
+    "mcp"
+  ],
+  "dependencies": {}
+}
