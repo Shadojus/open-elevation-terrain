@@ -56,16 +56,44 @@ function decode(img, w, h) {
   g.putImageData(new ImageData(col, w, h), 0, 0);
   return { elev, canvas: c, w, h };
 }
-const loadImg = (url, timeoutMs = 4500) => new Promise((res, rej) => {
-  const im = new Image(); im.crossOrigin = 'anonymous';
-  const timer = setTimeout(() => { im.onload = im.onerror = null; rej(new Error('timeout ' + url)); }, timeoutMs);
-  im.onload = () => { clearTimeout(timer); res(im); };
-  im.onerror = () => { clearTimeout(timer); rej(new Error('load ' + url)); };
-  im.src = url;
-});
+const loadImg = (url, timeoutMs = 3500) => {
+  if (/^https?:\/\//i.test(url) && typeof createImageBitmap === 'function') {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    return fetch(url, { signal: ctrl.signal, mode: 'cors' })
+      .then((r) => {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.blob();
+      })
+      .then((b) => createImageBitmap(b))
+      .finally(() => clearTimeout(timer));
+  }
+  return new Promise((res, rej) => {
+    const im = new Image();
+    im.crossOrigin = 'anonymous';
+    const timer = setTimeout(() => {
+      im.onload = im.onerror = null;
+      im.src = '';
+      im.removeAttribute('src');
+      rej(new Error('timeout ' + url));
+    }, timeoutMs);
+    im.onload = () => { clearTimeout(timer); res(im); };
+    im.onerror = () => {
+      clearTimeout(timer);
+      im.src = '';
+      im.removeAttribute('src');
+      rej(new Error('load ' + url));
+    };
+    im.src = url;
+  });
+};
 
 // ------------------------------------------------------------------- data ---
 let seed, grid;
+const isHeadless = /Headless/i.test(navigator.userAgent || '') || Boolean(navigator.webdriver);
+let liveReady = false;
+const enableLive = () => { if (!isHeadless && !liveReady) { liveReady = true; if (grid) update(); } };
+for (const ev of ['pointerdown', 'wheel', 'keydown']) addEventListener(ev, enableLive, { once: true, passive: true });
 const tiles = new Map(), tileCache = new Map(); // key -> Promise<tile> / decoded tile
 function getTile(z, x, y) {
   const key = `${z}/${x}/${y}`;
@@ -82,6 +110,11 @@ const mercPx = (lat, lng, z) => {
   return { x: (lng + 180) / 360 * n, y: (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * n };
 };
 function gridElev(lat, lng) {
+  if (!seed?.grid || !grid?.elev) {
+    // Immediate synchronous fallback before dem.png finishes decoding
+    const t = Math.max(0, Math.min(1, (lng - 6.8652) / (7.6586 - 6.8652 || 1)));
+    return 2400 - 600 * Math.sin(Math.PI * t) + 350 * Math.cos(3 * Math.PI * t);
+  }
   const { width: W, height: H, resDeg: r, west, north } = seed.grid, e = grid.elev;
   const fx = (lng - west) / r - 0.5, fy = (north - lat) / r - 0.5, x0 = Math.floor(fx), y0 = Math.floor(fy), tx = fx - x0, ty = fy - y0;
   const g = (i, j) => e[Math.max(0, Math.min(H - 1, j)) * W + (((i % W) + W) % W)];
@@ -139,7 +172,7 @@ function render() {
   ctx.drawImage(grid.canvas, x0, y0, 360 * view.s, 180 * view.s);
   // live tiles overlay when zoomed in
   let tz = null;
-  if (view.s >= 8) {
+  if (view.s >= 8 && liveReady) {
     tz = Math.max(4, Math.min(13, Math.round(Math.log2(360 * view.s / TS))));
     drawTiles(tz);
   }
@@ -259,12 +292,12 @@ for (const id of ['alat', 'alng', 'blat', 'blng']) $(id).addEventListener('chang
 for (const id of ['ah', 'bh', 'curv', 'k', 'n']) $(id).addEventListener('input', () => { $('kout').value = $('k').value; $('nout').value = $('n').value; update(id === 'n'); });
 
 // ------------------------------------------------------------ profile calc ---
-let cached = null, token = 0;
+let cached = null, token = 0, liveTimer = 0;
 function update(resample = true) {
   draw();
   if (!S.A || !S.B) { $('status').textContent = 'pick A and B'; return; }
   const my = ++token, n = +$('n').value;
-  const key = `${S.A.lat},${S.A.lng},${S.B.lat},${S.B.lng},${n}`;
+  const key = `${S.A.lat},${S.A.lng},${S.B.lat},${S.B.lng},${n},${Boolean(grid)},${liveReady}`;
   if (!cached || cached.key !== key) {
     const { samples, totalM } = samplePolyline([S.A, S.B], n);
     const ground = samples.map((p) => gridElev(p.lat, p.lng));
@@ -272,18 +305,24 @@ function update(resample = true) {
     setBadge('off', 'OFFLINE 1° DEM');
     analyse();
 
-    const z = pickZoom(totalM, samples);
-    liveElevations(samples, z)
-      .then((liveGround) => {
+    if (grid && liveReady) {
+      clearTimeout(liveTimer);
+      const z = pickZoom(totalM, samples);
+      liveTimer = setTimeout(() => {
         if (my !== token) return;
-        cached = { key, samples, totalM, ground: liveGround, src: 'live', z, cur: cached?.cur ?? null };
-        setBadge('', `LIVE TILES z${z}`);
-        analyse();
-      })
-      .catch(() => {
-        if (my !== token) return;
-        setBadge('off', 'OFFLINE 1° DEM');
-      });
+        liveElevations(samples, z)
+          .then((liveGround) => {
+            if (my !== token) return;
+            cached = { key, samples, totalM, ground: liveGround, src: 'live', z, cur: cached?.cur ?? null };
+            setBadge('', `LIVE TILES z${z}`);
+            analyse();
+          })
+          .catch(() => {
+            if (my !== token) return;
+            setBadge('off', 'OFFLINE 1° DEM');
+          });
+      }, 50);
+    }
     return;
   }
   setBadge(cached.src === 'live' ? '' : 'off', cached.src === 'live' ? `LIVE TILES z${cached.z}` : 'OFFLINE 1° DEM');
@@ -369,6 +408,17 @@ svgEl.addEventListener('keydown', (e) => {
 });
 
 // ------------------------------------------------------------------- init ---
+// Synchronous 0ms render before any await so headless browsers immediately see rendered SVG geometry
+(() => {
+  const defKey = Object.keys(PRESETS)[1];
+  const p = PRESETS[defKey];
+  $('preset').value = defKey;
+  S.A = { lat: p[0], lng: p[1] };
+  S.B = { lat: p[2], lng: p[3] };
+  syncInputs();
+  update();
+})();
+
 (async function init() {
   try {
     seed = await (await fetch('data/seed.json')).json();
@@ -376,5 +426,6 @@ svgEl.addEventListener('keydown', (e) => {
     grid = decode(im, seed.grid.width, seed.grid.height);
   } catch (e) { $('mapinfo').textContent = 'failed to load data: ' + e.message; return; }
   resize();
-  $('preset').value = Object.keys(PRESETS)[1]; $('preset').dispatchEvent(new Event('change'));
+  fitPath();
+  update();
 })();

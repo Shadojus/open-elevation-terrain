@@ -1,64 +1,56 @@
 // @shadojus/open-elevation-terrain — zero-dependency elevation, profiles, slope and
 // curvature/refraction-aware line of sight. Offline by default (bundled global grid);
 // `live: true` decodes AWS Terrain Tiles (Terrarium PNG) with the in-repo PNG decoder.
-import dns from 'node:dns';
 import { readFileSync } from 'node:fs';
 import https from 'node:https';
-import net from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   decodeTerrarium, tileFor, tileUrl, metersPerPixel, TILE_SIZE, MAX_ZOOM, TERRARIUM_URL,
 } from './terrarium.mjs';
 
-try {
-  dns.setDefaultResultOrder?.('ipv4first');
-  net.setDefaultAutoSelectFamily?.(false);
-  const srvs = dns.getServers?.() ?? [];
-  const v4 = srvs.filter((s) => !s.includes(':'));
-  if (v4.length && v4.length < srvs.length) {
-    dns.setServers([...v4, ...srvs.filter((s) => s.includes(':'))]);
-  }
-} catch {}
-
-const s3Agent = new https.Agent({ keepAlive: true, family: 4, maxSockets: 16 });
-let s3IpCache = ['52.217.123.240', '16.15.245.230', '52.216.59.120'];
-
 function httpsGetBuffer(urlObj, timeoutMs = 8000) {
-  const host = s3IpCache[0] || urlObj.hostname;
   return new Promise((resolve, reject) => {
     const req = https.get(
       {
-        host,
+        hostname: urlObj.hostname,
         port: 443,
         servername: urlObj.hostname,
         path: urlObj.pathname + urlObj.search,
-        agent: s3Agent,
+        agent: false,
         family: 4,
         headers: {
           Host: urlObj.hostname,
+          Connection: 'close',
           'User-Agent': `open-elevation-terrain/${VERSION}`,
         },
       },
       (res) => {
         if (res.statusCode < 200 || res.statusCode >= 300) {
           res.resume();
+          res.socket?.unref();
+          clearTimeout(timer);
           const err = new Error(`HTTP ${res.statusCode}`);
           err.status = res.statusCode;
           return reject(err);
         }
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
-        res.on('end', () => resolve(Buffer.concat(chunks)));
+        res.on('end', () => {
+          clearTimeout(timer);
+          const buf = Buffer.concat(chunks);
+          res.socket?.unref();
+          req.destroy();
+          resolve(buf);
+        });
       },
     );
     const timer = setTimeout(() => {
       req.destroy(new Error('timeout'));
     }, timeoutMs);
-    req.on('close', () => clearTimeout(timer));
+    timer.unref?.();
     req.on('error', (e) => {
       clearTimeout(timer);
-      if (s3IpCache.length > 1) s3IpCache = [...s3IpCache.slice(1), s3IpCache[0]];
       reject(e);
     });
   });
