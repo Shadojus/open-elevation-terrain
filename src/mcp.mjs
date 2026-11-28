@@ -2,7 +2,10 @@
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { realpathSync } from 'node:fs';
-import { VERSION, getElevation, elevationProfile, terrainSlope, lineOfSight, TileCache, MAX_ZOOM } from './index.mjs';
+import {
+  VERSION, getElevation, elevationProfile, terrainSlope, lineOfSight,
+  listLandmarks, nearestLandmarks, loadSources, LANDMARK_KINDS, TileCache, MAX_ZOOM,
+} from './index.mjs';
 
 export const PROTOCOL_VERSION = '2024-11-05';
 
@@ -42,6 +45,26 @@ export const TOOLS = [
       required: ['observer', 'target'],
     },
   },
+  {
+    name: 'list_landmarks',
+    description: 'List or search bundled reference landmarks (peaks, volcanoes, depressions, lakes, ocean deeps, high cities), or find landmarks nearest to coordinates.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        q: { type: 'string', description: 'Optional search substring matching landmark id or name' },
+        kind: { type: 'string', enum: LANDMARK_KINDS, description: 'Optional kind filter' },
+        country: { type: 'string', description: 'Optional ISO-3166-1 alpha-2 country code' },
+        lat: latP,
+        lng: lngP,
+        limit: { type: 'integer', minimum: 1, maximum: 500, default: 50 },
+      },
+    },
+  },
+  {
+    name: 'list_elevation_sources',
+    description: 'List elevation data sources (AWS Terrain Tiles Terrarium, SRTM, GMTED2010, ETOPO1), licenses, attribution, and allowed upstream hosts.',
+    inputSchema: { type: 'object', properties: {} },
+  },
 ];
 
 export function createHandler({ fetchImpl, cache = new TileCache() } = {}) {
@@ -65,6 +88,15 @@ export function createHandler({ fetchImpl, cache = new TileCache() } = {}) {
           if (!a.include_profile) r.profile = `${r.profile.length} samples (set include_profile: true to return them)`;
           return text(r);
         }
+        case 'list_landmarks': {
+          const limit = Math.max(1, Math.min(500, Number(a.limit) || 50));
+          const items = (a.lat !== undefined && a.lng !== undefined)
+            ? nearestLandmarks(a.lat, a.lng, { limit })
+            : listLandmarks({ q: a.q ?? '', kind: a.kind, country: a.country, limit });
+          return text({ count: items.length, landmarks: items });
+        }
+        case 'list_elevation_sources':
+          return text(loadSources());
         default: return null;
       }
     } catch (e) {

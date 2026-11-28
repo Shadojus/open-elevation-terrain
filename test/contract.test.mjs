@@ -289,13 +289,18 @@ test('node:sqlite TileCache persists tiles and serves later offline lookups', as
   cache.close();
 });
 
-test('upstream allowlist blocks everything except the Terrarium bucket', async () => {
+test('upstream allowlist blocks everything except the Terrarium bucket, and live tile errors fall back to offline-grid', async () => {
   assert.throws(() => T.assertAllowedUrl('https://evil.example/elevation-tiles-prod/terrarium/1/1/1.png'), /blocked/);
   assert.throws(() => T.assertAllowedUrl('http://s3.amazonaws.com/elevation-tiles-prod/terrarium/1/1/1.png'), /blocked/);
   assert.throws(() => T.assertAllowedUrl('https://s3.amazonaws.com/other-bucket/x.png'), /blocked/);
   assert.ok(T.assertAllowedUrl(T.tileUrl(3, 1, 2)));
   const failing = async () => new Response('x', { status: 403 });
-  await assert.rejects(T.getElevation(1, 1, { live: true, zoom: 5, fetchImpl: failing, cache: new T.TileCache() }), /HTTP 403/);
+  await assert.rejects(T.fetchTile(5, 1, 1, { fetchImpl: failing, cache: new T.TileCache(), retries: 1 }), /HTTP 403/);
+  const fb = await T.getElevation(27.9881, 86.925, { live: true, zoom: 5, fetchImpl: failing, cache: new T.TileCache() });
+  assert.equal(fb.source, 'offline-grid');
+  assert.equal(fb.fallback, true);
+  assert.match(fb.liveError, /HTTP 403/);
+  assert.ok(fb.elevationM > 3000);
 });
 
 // -------------------------------------------------------------- server ---
@@ -367,13 +372,15 @@ test('RateLimiter keys IPv6 by /64 and returns 429', async () => {
 });
 
 // ------------------------------------------------------------------ MCP ---
-test('MCP: initialize, tools/list and all four tools', async () => {
+test('MCP: initialize, tools/list and all six tools', async () => {
   const h = createHandler({ fetchImpl: mockFetch() });
   const init = await h({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
   assert.equal(init.result.protocolVersion, '2024-11-05'); assert.equal(PROTOCOL_VERSION, '2024-11-05');
   const list = await h({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-  assert.deepEqual(list.result.tools.map((t) => t.name), ['get_point_elevation', 'compute_elevation_profile', 'compute_terrain_slope', 'check_line_of_sight']);
-  assert.equal(TOOLS.length, 4);
+  assert.deepEqual(list.result.tools.map((t) => t.name), [
+    'get_point_elevation', 'compute_elevation_profile', 'compute_terrain_slope', 'check_line_of_sight', 'list_landmarks', 'list_elevation_sources',
+  ]);
+  assert.equal(TOOLS.length, 6);
   const call = async (name, args) => JSON.parse((await h({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name, arguments: args } })).result.content[0].text);
   assert.equal((await call('get_point_elevation', { lat: 27.9881, lng: 86.925 })).source, 'grid');
   assert.equal((await call('get_point_elevation', { lat: 0.01, lng: 0.01, live: true })).source, 'terrarium');
@@ -381,6 +388,10 @@ test('MCP: initialize, tools/list and all four tools', async () => {
   assert.equal(typeof (await call('compute_terrain_slope', { lat: 46, lng: 7.5 })).slopeDeg, 'number');
   const los = await call('check_line_of_sight', { observer: { lat: 0, lng: 0 }, target: { lat: 0, lng: 0.5 }, observer_height_m: 100, target_height_m: 100 });
   assert.equal(typeof los.visible, 'boolean'); assert.equal(typeof los.profile, 'string');
+  const lm = await call('list_landmarks', { kind: 'peak', limit: 5 });
+  assert.equal(lm.count, 5);
+  const srcs = await call('list_elevation_sources', {});
+  assert.ok(srcs.sources.length >= 4);
   const bad = await h({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'get_point_elevation', arguments: { lat: 200, lng: 0 } } });
   assert.equal(bad.result.isError, true);
   assert.equal((await h({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'nope' } })).error.code, -32602);
@@ -402,20 +413,28 @@ test('MCP stdio transport (in-process and subprocess)', async () => {
   const child = spawn(process.execPath, [join(ROOT, 'src', 'mcp.mjs')], { stdio: ['pipe', 'pipe', 'inherit'] });
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/list' }) + '\n');
   const [chunk] = await once(child.stdout, 'data');
-  assert.equal(JSON.parse(chunk.toString().split('\n')[0]).result.tools.length, 4);
+  assert.equal(JSON.parse(chunk.toString().split('\n')[0]).result.tools.length, 6);
   child.kill();
 });
 
 // ------------------------------------------------------------------ CLI ---
-test('CLI commands', async () => {
+test('CLI commands (both <lat>,<lng> and <lat> <lng>)', async () => {
   const lines = []; const out = (s) => lines.push(s);
   assert.equal(await run(['elevation', '27.9881', '86.925', '--json'], { out }), 0);
   assert.equal(JSON.parse(lines.pop()).source, 'grid');
+  assert.equal(await run(['elevation', '47.421,10.985', '--json'], { out }), 0);
+  assert.equal(JSON.parse(lines.pop()).source, 'grid');
   assert.equal(await run(['profile', '45,7', '46,7', '--samples', '4', '--json'], { out }), 0);
+  assert.equal(JSON.parse(lines.pop()).samples.length, 4);
+  assert.equal(await run(['profile', '45', '7', '46', '7', '--samples', '4', '--json'], { out }), 0);
   assert.equal(JSON.parse(lines.pop()).samples.length, 4);
   assert.equal(await run(['slope', '46', '7.5'], { out }), 0);
   assert.match(lines.pop(), /^slope /);
+  assert.equal(await run(['slope', '46,7.5'], { out }), 0);
+  assert.match(lines.pop(), /^slope /);
   assert.equal(await run(['los', '0,0', '0,0.3', '--observer-height', '50', '--target-height', '50'], { out }), 0);
+  assert.match(lines.pop(), /^(VISIBLE|BLOCKED) /);
+  assert.equal(await run(['los', '0', '0', '0', '0.3', '--observer-height', '50', '--target-height', '50'], { out }), 0);
   assert.match(lines.pop(), /^(VISIBLE|BLOCKED) /);
   assert.equal(await run(['landmarks', '--kind', 'depression', '--json'], { out }), 0);
   assert.ok(JSON.parse(lines.pop()).every((l) => l.kind === 'depression'));

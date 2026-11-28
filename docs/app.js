@@ -56,9 +56,12 @@ function decode(img, w, h) {
   g.putImageData(new ImageData(col, w, h), 0, 0);
   return { elev, canvas: c, w, h };
 }
-const loadImg = (url) => new Promise((res, rej) => {
+const loadImg = (url, timeoutMs = 4500) => new Promise((res, rej) => {
   const im = new Image(); im.crossOrigin = 'anonymous';
-  im.onload = () => res(im); im.onerror = () => rej(new Error('load ' + url)); im.src = url;
+  const timer = setTimeout(() => { im.onload = im.onerror = null; rej(new Error('timeout ' + url)); }, timeoutMs);
+  im.onload = () => { clearTimeout(timer); res(im); };
+  im.onerror = () => { clearTimeout(timer); rej(new Error('load ' + url)); };
+  im.src = url;
 });
 
 // ------------------------------------------------------------------- data ---
@@ -257,26 +260,33 @@ for (const id of ['ah', 'bh', 'curv', 'k', 'n']) $(id).addEventListener('input',
 
 // ------------------------------------------------------------ profile calc ---
 let cached = null, token = 0;
-async function update(resample = true) {
+function update(resample = true) {
   draw();
   if (!S.A || !S.B) { $('status').textContent = 'pick A and B'; return; }
   const my = ++token, n = +$('n').value;
   const key = `${S.A.lat},${S.A.lng},${S.B.lat},${S.B.lng},${n}`;
   if (!cached || cached.key !== key) {
     const { samples, totalM } = samplePolyline([S.A, S.B], n);
-    setBadge('busy', 'LOADING…');
-    let ground, src, z = null;
-    try {
-      z = pickZoom(totalM, samples); ground = await liveElevations(samples, z); src = 'live';
-      if (my !== token) return;
-    } catch (err) {
-      if (my !== token) return;
-      ground = samples.map((p) => gridElev(p.lat, p.lng)); src = 'grid';
-    }
-    cached = { key, samples, totalM, ground, src, z };
+    const ground = samples.map((p) => gridElev(p.lat, p.lng));
+    cached = { key, samples, totalM, ground, src: 'grid', z: null };
+    setBadge('off', 'OFFLINE 1° DEM');
+    analyse();
+
+    const z = pickZoom(totalM, samples);
+    liveElevations(samples, z)
+      .then((liveGround) => {
+        if (my !== token) return;
+        cached = { key, samples, totalM, ground: liveGround, src: 'live', z, cur: cached?.cur ?? null };
+        setBadge('', `LIVE TILES z${z}`);
+        analyse();
+      })
+      .catch(() => {
+        if (my !== token) return;
+        setBadge('off', 'OFFLINE 1° DEM');
+      });
+    return;
   }
-  if (my !== token) return;
-  setBadge(cached.src === 'live' ? '' : 'off', cached.src === 'live' ? `LIVE TILES z${cached.z}` : 'OFFLINE GRID');
+  setBadge(cached.src === 'live' ? '' : 'off', cached.src === 'live' ? `LIVE TILES z${cached.z}` : 'OFFLINE 1° DEM');
   analyse();
 }
 function setBadge(cls, t) { const b = $('badge'); b.className = 'badge ' + cls; b.textContent = t; }

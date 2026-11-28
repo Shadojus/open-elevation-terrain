@@ -14,13 +14,15 @@ export interface LiveOptions {
   cache?: TileCache;
 }
 
-export type ElevationSource = 'grid' | 'terrarium' | 'cache' | 'given';
+export type ElevationSource = 'grid' | 'offline-grid' | 'terrarium' | 'cache' | 'given';
 
 export interface ElevationResult {
   lat: number; lng: number;
   /** Metres above mean sea level; negative below sea level / bathymetry. */
   elevationM: number;
   source: ElevationSource;
+  fallback?: boolean;
+  liveError?: string;
   zoom: number | null;
   tile?: { z: number; x: number; y: number };
   resolutionM: number;

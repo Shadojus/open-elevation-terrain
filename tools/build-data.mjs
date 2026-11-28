@@ -7,10 +7,10 @@
 //   node tools/build-data.mjs [--res 0.5] [--grid-zoom 3] [--landmark-zoom 12] [--check]
 //
 // --check verifies the mirrors match data/ without touching the network.
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { decodeTerrarium, encodeTerrarium, lngLatToPixel, tileUrl, TILE_SIZE } from '../src/terrarium.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -223,6 +223,10 @@ async function build() {
   sync();
 }
 
-if (process.argv.includes('--check')) process.exit(sync({ check: true }) ? 1 : 0);
-else if (process.argv.includes('--sync')) sync();
-else await build();
+export { sync, build };
+
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  if (process.argv.includes('--check')) process.exit(sync({ check: true }) ? 1 : 0);
+  else if (process.argv.includes('--sync')) sync();
+  else await build();
+}
