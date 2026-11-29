@@ -1,7 +1,10 @@
 // @shadojus/open-elevation-terrain — zero-dependency elevation, profiles, slope and
 // curvature/refraction-aware line of sight. Offline by default (bundled global grid);
 // `live: true` decodes AWS Terrain Tiles (Terrarium PNG) with the in-repo PNG decoder.
+import dns from 'node:dns';
 import { readFileSync } from 'node:fs';
+import zlib from 'node:zlib';
+try { dns.setDefaultResultOrder('ipv4first'); } catch { /* ignore */ }
 import https from 'node:https';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -535,5 +538,23 @@ export function nearestLandmarks(lat, lng, { limit = 5 } = {}) {
     .slice(0, Math.max(1, Math.min(100, limit)));
 }
 
-export const LANDMARK_KINDS = ['peak', 'volcano', 'city', 'lake', 'depression', 'ocean', 'landmark'];
+export const LANDMARK_KINDS = ['peak', 'volcano', 'pass', 'canyon', 'city', 'lake', 'depression', 'ocean', 'landmark'];
+
+let _worldLandmarks;
+export function loadWorldLandmarks() {
+  if (_worldLandmarks) return _worldLandmarks;
+  try {
+    const gz = readFileSync(join(DATA_DIR, 'landmarks-world.json.gz'));
+    _worldLandmarks = JSON.parse(zlib.gunzipSync(gz).toString('utf8'));
+    return _worldLandmarks;
+  } catch {
+    const s = loadSeed();
+    return { count: s.landmarks.length, landmarks: s.landmarks, routes: s.routes || [] };
+  }
+}
+
+export function listSightlineRoutes() {
+  return loadWorldLandmarks().routes || loadSeed().routes || [];
+}
+
 export { TILE_SIZE };

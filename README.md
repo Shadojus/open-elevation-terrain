@@ -6,7 +6,7 @@
 
 Zero-dependency global **elevation**, **elevation profiles**, **terrain slope & aspect**, and **Earth-curvature + refraction aware line of sight** — with an in-repo PNG/Terrarium decoder (`node:zlib` only), a bundled offline global DEM grid, a `node:sqlite` tile & point cache, a REST server, CLI, MCP server and a pure-stdlib Python port.
 
-Visualizer (GitHub Pages): [`docs/`](docs/index.html) — dark-instrument world map, two-point great-circle cross-section, Earth-curvature bulge, sightline ray and live AWS Terrain Tiles decoded on `<canvas>`.
+**Live Tool:** <https://open-elevation-terrain.shadojus.com> (part of [shadojus.com/open](https://shadojus.com/open)) · Static Visualizer: [`docs/`](docs/index.html) — dark-instrument world map, two-point great-circle cross-section, Earth-curvature bulge, sightline ray and live AWS Terrain Tiles decoded on `<canvas>`.
 
 ## Quick start
 
