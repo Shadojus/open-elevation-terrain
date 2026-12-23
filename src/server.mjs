@@ -3,7 +3,7 @@ import http from 'node:http';
 import { createHash } from 'node:crypto';
 import {
   VERSION, getElevation, elevationProfile, terrainSlope, lineOfSight, listLandmarks, getLandmark,
-  nearestLandmarks, loadSources, loadSeed, LANDMARK_KINDS, TileCache, MAX_ZOOM, DEFAULT_ZOOM,
+  nearestLandmarks, loadSources, loadSeed, toNumber, LANDMARK_KINDS, TileCache, MAX_ZOOM, DEFAULT_ZOOM,
 } from './index.mjs';
 
 export { VERSION };
@@ -22,15 +22,18 @@ export function rateKey(addr = '') {
 }
 
 export class RateLimiter {
-  constructor({ max = 120, windowMs = 60_000, now = Date.now } = {}) {
-    this.max = max; this.windowMs = windowMs; this.now = now; this.hits = new Map();
+  constructor({ max = 120, windowMs = 60_000, now = Date.now, maxClients = 10_000 } = {}) {
+    this.maxClients = maxClients; this.max = max; this.windowMs = windowMs; this.now = now; this.hits = new Map();
   }
   take(addr, cost = 1) {
     const k = rateKey(addr), t = this.now();
     let e = this.hits.get(k);
-    if (!e || t - e.start >= this.windowMs) { e = { start: t, n: 0 }; this.hits.set(k, e); }
+    if (!e || t - e.start >= this.windowMs) {
+      e = { start: t, n: 0 };
+      this.hits.delete(k); this.hits.set(k, e); // oldest window first
+      if (this.hits.size > this.maxClients) this.hits.delete(this.hits.keys().next().value);
+    }
     e.n += cost;
-    if (this.hits.size > 10_000) for (const [kk, v] of this.hits) if (t - v.start >= this.windowMs) this.hits.delete(kk);
     return { ok: e.n <= this.max, remaining: Math.max(0, this.max - e.n), resetMs: e.start + this.windowMs - t };
   }
 }
@@ -45,7 +48,7 @@ export function openApi() {
   const lat = (n = 'lat') => q(n, { type: 'number', minimum: -90, maximum: 90 }, 'Latitude (WGS84 degrees)', true);
   const lng = (n = 'lng') => q(n, { type: 'number', minimum: -180, maximum: 180 }, 'Longitude (WGS84 degrees); `lon` is accepted too', true);
   const live = q('live', { type: 'boolean', default: false }, 'Decode live AWS Terrain Tiles (Terrarium PNG) instead of the bundled 1° grid');
-  const zoom = q('zoom', { type: 'integer', minimum: 0, maximum: MAX_ZOOM, default: DEFAULT_ZOOM }, 'Tile zoom for live lookups');
+  const zoom = q('zoom', { type: 'integer', minimum: 0, maximum: MAX_ZOOM, default: DEFAULT_ZOOM }, 'Tile zoom for live lookups; paths that would touch more than 48 tiles use a coarser zoom');
   return {
     openapi: '3.1.0',
     info: {
@@ -70,8 +73,8 @@ export function openApi() {
         get: {
           summary: 'Line of sight between two points (Earth curvature + atmospheric refraction)',
           parameters: [lat('from_lat'), lng('from_lng'), lat('to_lat'), lng('to_lng'),
-            q('observer_height_m', { type: 'number', default: 2 }), q('target_height_m', { type: 'number', default: 2 }),
-            q('refraction_k', { type: 'number', minimum: 0, maximum: 0.99, default: 0.13 }), q('samples', { type: 'integer', minimum: 2, maximum: 512, default: 48 }), live, zoom],
+            q('observer_height_m', { type: 'number', minimum: 0, maximum: 100_000, default: 2 }), q('target_height_m', { type: 'number', minimum: 0, maximum: 100_000, default: 2 }),
+            q('refraction_k', { type: 'number', minimum: 0, maximum: 0.99, default: 0.13 }), q('samples', { type: 'integer', minimum: 16, maximum: 512, default: 48 }), live, zoom],
           responses: ok('Line of sight', 'LineOfSight'),
         },
       },
@@ -97,13 +100,13 @@ export function openApi() {
 }
 
 class BadRequest extends Error {}
-const num = (v, d) => (v === null || v === '' || v === undefined ? d : Number(v));
+const num = (v, d) => (v === null || v === '' || v === undefined ? d : toNumber(v));
 const bool = (v) => v === '1' || v === 'true' || v === 'yes';
 const clampInt = (v, d, lo, hi) => { const n = Math.trunc(num(v, d)); if (!Number.isFinite(n)) throw new BadRequest('integer parameter is not a number'); return Math.min(hi, Math.max(lo, n)); };
 function coord(sp, latKey, lngKeys) {
   const la = sp.get(latKey), lo = lngKeys.map((k) => sp.get(k)).find((v) => v !== null);
-  const lat = Number(la), lng = Number(lo);
-  if (la === null || lo === undefined || la === '' || lo === '' || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+  const lat = toNumber(la), lng = toNumber(lo);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
     throw new BadRequest(`${latKey} (-90..90) and ${lngKeys[0]} (-180..180) are required`);
   }
   return { lat, lng };
@@ -122,13 +125,13 @@ export function createServer({ limiter = new RateLimiter(), fetchImpl, cache = n
       ETag: etag, ...extra,
     };
     const inm = req.headers['if-none-match'];
-    if (status === 200 && inm && inm.split(/\s*,\s*/).some((t) => t === etag || t === `W/${etag}` || t === '*')) { res.writeHead(304, headers); return res.end(); }
+    if (status === 200 && inm && inm.split(',').map((t) => t.trim()).some((t) => t === etag || t === `W/${etag}` || t === '*')) { res.writeHead(304, headers); return res.end(); }
     res.writeHead(status, headers);
     res.end(req.method === 'HEAD' ? undefined : payload);
   };
   const err = (req, res, status, message) => json(req, res, status, { error: message }, { 'Cache-Control': 'no-store' });
 
-  return http.createServer(async (req, res) => {
+  return http.createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, async (req, res) => {
     try {
       if (req.method === 'OPTIONS') {
         res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS', 'Access-Control-Allow-Headers': 'If-None-Match', 'Access-Control-Max-Age': '86400' });
@@ -136,7 +139,9 @@ export function createServer({ limiter = new RateLimiter(), fetchImpl, cache = n
       }
       if (req.method !== 'GET' && req.method !== 'HEAD') return err(req, res, 405, 'method not allowed');
       const url = new URL(req.url, 'http://localhost');
-      const p = url.pathname.replace(/\/+$/, '') || '/';
+      let end = url.pathname.length;
+      while (end > 1 && url.pathname[end - 1] === '/') end--;
+      const p = url.pathname.slice(0, end);
       const sp = url.searchParams;
       const live = allowLive && bool(sp.get('live'));
       const rl = limiter.take(req.socket.remoteAddress, live ? 5 : 1);
@@ -155,7 +160,7 @@ export function createServer({ limiter = new RateLimiter(), fetchImpl, cache = n
       }
       if (p === '/v1/profile') {
         const raw = sp.get('path') ?? '';
-        const pts = raw.split('|').filter(Boolean).map((s) => s.split(',').map(Number));
+        const pts = raw.split('|').filter(Boolean).map((s) => s.split(',').map(toNumber));
         if (pts.length < 2 || pts.length > 100 || pts.some((x) => x.length !== 2 || !x.every(Number.isFinite) || Math.abs(x[0]) > 90 || Math.abs(x[1]) > 180)) {
           throw new BadRequest('path must be 2..100 "lat,lng" pairs separated by |');
         }
@@ -163,7 +168,7 @@ export function createServer({ limiter = new RateLimiter(), fetchImpl, cache = n
       }
       if (p === '/v1/slope') {
         const { lat, lng } = coord(sp, 'lat', ['lng', 'lon']);
-        const spacingM = sp.get('spacing_m') === null ? undefined : Number(sp.get('spacing_m'));
+        const spacingM = sp.get('spacing_m') === null ? undefined : toNumber(sp.get('spacing_m'));
         if (spacingM !== undefined && !(spacingM >= 1 && spacingM <= 200_000)) throw new BadRequest('spacing_m must be 1..200000');
         return json(req, res, 200, await terrainSlope(lat, lng, { ...opts, spacingM }));
       }
@@ -173,7 +178,7 @@ export function createServer({ limiter = new RateLimiter(), fetchImpl, cache = n
         const observerHeightM = num(sp.get('observer_height_m'), 2), targetHeightM = num(sp.get('target_height_m'), 2), refractionK = num(sp.get('refraction_k'), 0.13);
         if (![observerHeightM, targetHeightM].every((h) => Number.isFinite(h) && h >= 0 && h <= 100_000)) throw new BadRequest('heights must be 0..100000 m');
         if (!(refractionK >= 0 && refractionK < 1)) throw new BadRequest('refraction_k must be in [0, 1)');
-        return json(req, res, 200, await lineOfSight(from, to, { ...opts, observerHeightM, targetHeightM, refractionK, samples: clampInt(sp.get('samples'), 48, 2, 512) }));
+        return json(req, res, 200, await lineOfSight(from, to, { ...opts, observerHeightM, targetHeightM, refractionK, samples: clampInt(sp.get('samples'), 48, 16, 512) }));
       }
       if (p === '/v1/landmarks') {
         const limit = clampInt(sp.get('limit'), 200, 1, 500);

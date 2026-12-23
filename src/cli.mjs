@@ -3,7 +3,7 @@
 import { pathToFileURL } from 'node:url';
 import { realpathSync } from 'node:fs';
 import {
-  VERSION, getElevation, elevationProfile, terrainSlope, lineOfSight, listLandmarks, nearestLandmarks, TileCache,
+  VERSION, getElevation, elevationProfile, terrainSlope, lineOfSight, listLandmarks, nearestLandmarks, toNumber, TileCache,
 } from './index.mjs';
 
 const HELP = `open-elevation-terrain ${VERSION}
@@ -48,11 +48,11 @@ export function parsePoints(tokens) {
     const t = String(tokens[i] ?? '').trim();
     if (!t) continue;
     if (t.includes(',')) {
-      const [lat, lng] = t.split(',').map((s) => Number(s.trim()));
+      const [lat, lng] = t.split(',').map(toNumber);
       if (!Number.isFinite(lat) || !Number.isFinite(lng)) throw new RangeError(`expected "lat,lng", got "${tokens[i]}"`);
       pts.push({ lat, lng });
     } else if (i + 1 < tokens.length && !String(tokens[i + 1]).includes(',')) {
-      const lat = Number(t), lng = Number(String(tokens[++i]).trim());
+      const lat = toNumber(t), lng = toNumber(String(tokens[++i]));
       if (!Number.isFinite(lat) || !Number.isFinite(lng)) throw new RangeError(`expected "<lat> <lng>", got "${t} ${tokens[i]}"`);
       pts.push({ lat, lng });
     } else {
@@ -62,7 +62,7 @@ export function parsePoints(tokens) {
   return pts;
 }
 
-const optNum = (v, d) => (v === undefined ? d : Number(v));
+const optNum = (v, d) => (v === undefined ? d : toNumber(v));
 
 export async function run(argv, { out = (s) => process.stdout.write(s + '\n'), fetchImpl } = {}) {
   const { pos, flags } = parseArgs(argv);

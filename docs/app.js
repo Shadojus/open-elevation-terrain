@@ -12,6 +12,10 @@ const haversineM = (a, b) => {
 function interpolateGreatCircle(a, b, f) {
   const d = haversineM(a, b) / R;
   if (d < 1e-12) return { lat: a.lat, lng: a.lng };
+  if (Math.PI - d < 1e-9) { // antipodal: every direction is a shortest path, so go north over the pole
+    const up = a.lat + 180 * f;
+    return up <= 90 ? { lat: up, lng: a.lng } : { lat: 180 - up, lng: a.lng > 0 ? a.lng - 180 : a.lng + 180 };
+  }
   const A = Math.sin((1 - f) * d) / Math.sin(d), B = Math.sin(f * d) / Math.sin(d);
   const [la1, lo1, la2, lo2] = [a.lat * RAD, a.lng * RAD, b.lat * RAD, b.lng * RAD];
   const x = A * Math.cos(la1) * Math.cos(lo1) + B * Math.cos(la2) * Math.cos(lo2);
@@ -38,87 +42,100 @@ const effR = (k) => R / (1 - k);
 const horizonM = (h, k) => { const Re = effR(k), hh = Math.max(0, h); return Math.sqrt(2 * Re * hh + hh * hh); };
 
 // -------------------------------------------------------------- colouring ---
-const STOPS = [[-8000, 5, 11, 31], [-4000, 9, 30, 62], [-1000, 14, 52, 92], [-1, 22, 82, 110],
-  [0, 26, 58, 46], [400, 44, 84, 52], [1500, 92, 98, 56], [3000, 128, 108, 72], [5000, 168, 150, 130], [8000, 245, 245, 245]];
-function color(e, out, o) {
+const STOPS = [[-8000, 5, 11, 31], [-4000, 9, 30, 62], [-1000, 14, 52, 92], [0, 22, 82, 110],
+  [0.01, 26, 58, 46], [400, 44, 84, 52], [1500, 92, 98, 56], [3000, 128, 108, 72], [5000, 168, 150, 130], [8000, 245, 245, 245]];
+function color(e, out, o, shade = 1) {
   let i = 1;
   while (i < STOPS.length - 1 && e > STOPS[i][0]) i++;
   const a = STOPS[i - 1], b = STOPS[i];
   const t = Math.max(0, Math.min(1, (e - a[0]) / (b[0] - a[0])));
-  out[o] = a[1] + (b[1] - a[1]) * t; out[o + 1] = a[2] + (b[2] - a[2]) * t; out[o + 2] = a[3] + (b[3] - a[3]) * t; out[o + 3] = 255;
+  for (let c = 1; c < 4; c++) out[o + c - 1] = (a[c] + (b[c] - a[c]) * t) * shade;
+  out[o + 3] = 255;
 }
-function decode(img, w, h) {
+/** Terrarium pixels -> metres. */
+function decodeElev(img, w, h) {
   const c = document.createElement('canvas'); c.width = w; c.height = h;
   const g = c.getContext('2d', { willReadFrequently: true });
   g.drawImage(img, 0, 0);
-  const px = g.getImageData(0, 0, w, h).data, elev = new Float32Array(w * h), col = new Uint8ClampedArray(w * h * 4);
-  for (let i = 0; i < w * h; i++) { elev[i] = px[i * 4] * 256 + px[i * 4 + 1] + px[i * 4 + 2] / 256 - 32768; color(elev[i], col, i * 4); }
-  g.putImageData(new ImageData(col, w, h), 0, 0);
-  return { elev, canvas: c, w, h };
+  const px = g.getImageData(0, 0, w, h).data, elev = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) elev[i] = px[i * 4] * 256 + px[i * 4 + 1] + px[i * 4 + 2] / 256 - 32768;
+  return elev;
 }
-const loadImg = (url, timeoutMs = 3500) => {
-  if (/^https?:\/\//i.test(url) && typeof createImageBitmap === 'function') {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    return fetch(url, { signal: ctrl.signal, mode: 'cors' })
-      .then((r) => {
-        if (!r.ok) throw new Error('HTTP ' + r.status);
-        return r.blob();
-      })
-      .then((b) => createImageBitmap(b))
-      .finally(() => clearTimeout(timer));
-  }
-  return new Promise((res, rej) => {
-    const im = new Image();
-    im.crossOrigin = 'anonymous';
-    const timer = setTimeout(() => {
-      im.onload = im.onerror = null;
-      im.src = '';
-      im.removeAttribute('src');
-      rej(new Error('timeout ' + url));
-    }, timeoutMs);
-    im.onload = () => { clearTimeout(timer); res(im); };
-    im.onerror = () => {
-      clearTimeout(timer);
-      im.src = '';
-      im.removeAttribute('src');
-      rej(new Error('load ' + url));
-    };
-    im.src = url;
-  });
-};
+function paint(w, h, elevAt, shadeAt) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const col = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) color(elevAt(x, y), col, (y * w + x) * 4, shadeAt ? shadeAt(x, y) : 1);
+  c.getContext('2d').putImageData(new ImageData(col, w, h), 0, 0);
+  return c;
+}
+/** One Web-Mercator tile: elevations plus a hill-shaded picture (light from the north-west). */
+function decodeTile(img, z, y) {
+  const elev = decodeElev(img, TS, TS);
+  const lat = mercLat((y + 0.5) / 2 ** z), cell = 2 * Math.PI * R * Math.cos(lat * RAD) / (TS * 2 ** z);
+  const k = (z < 10 ? 1 + (10 - z) * 0.9 : 1) / cell;
+  const at = (i, j) => Math.max(0, elev[Math.max(0, Math.min(TS - 1, j)) * TS + Math.max(0, Math.min(TS - 1, i))]);
+  const shade = (i, j) => {
+    const dx = (at(i + 1, j) - at(i - 1, j)) * k / (i % (TS - 1) ? 2 : 1), dy = (at(i, j + 1) - at(i, j - 1)) * k / (j % (TS - 1) ? 2 : 1);
+    const lit = (0.7 + 0.5 * dx + 0.5 * dy) / Math.sqrt(1 + dx * dx + dy * dy); // 0.7 on flat ground
+    return Math.max(0.35, Math.min(1.7, 0.3 + lit));
+  };
+  return { elev, canvas: paint(TS, TS, (i, j) => elev[j * TS + i], shade) };
+}
+async function loadImg(url, timeoutMs = 10000) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), mode: 'cors', credentials: 'omit' });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return createImageBitmap(await r.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+}
 
 // ------------------------------------------------------------------- data ---
-let seed, grid;
-const isHeadless = /Headless/i.test(navigator.userAgent || '') || Boolean(navigator.webdriver);
-let liveReady = false;
-const enableLive = () => { if (!isHeadless && !liveReady) { liveReady = true; if (grid) update(); } };
-for (const ev of ['pointerdown', 'wheel', 'keydown']) addEventListener(ev, enableLive, { once: true, passive: true });
-const tiles = new Map(), tileCache = new Map(); // key -> Promise<tile> / decoded tile
+let seed = null, grid = null; // grid: { elev, canvas (Mercator picture) }
+const MAX_TILES = 160, RETRY_MS = 20000;
+const tiles = new Map(), tileCache = new Map(), failed = new Map(); // key -> Promise<tile> / decoded tile / time of failure
 function getTile(z, x, y) {
   const key = `${z}/${x}/${y}`;
   if (!tiles.has(key)) {
-    if (tiles.size > 400) { const o = tiles.keys().next().value; tiles.delete(o); tileCache.delete(o); }
-    const p = loadImg(TILE_URL(z, x, y)).then((im) => decode(im, TS, TS)).then((t) => { tileCache.set(key, t); if (typeof draw === 'function') draw(); return t; });
-    p.catch(() => tiles.delete(key));
+    while (tiles.size >= MAX_TILES) { const o = tiles.keys().next().value; tiles.delete(o); tileCache.delete(o); }
+    const p = loadImg(TILE_URL(z, x, y)).then((im) => decodeTile(im, z, y)).then((t) => { if (tiles.get(key) === p) tileCache.set(key, t); failed.delete(key); draw(); return t; });
+    p.catch(() => { if (tiles.get(key) === p) tiles.delete(key); failed.set(key, Date.now()); });
     tiles.set(key, p);
   }
-  return tiles.get(key);
+  const hit = tiles.get(key); tiles.delete(key); tiles.set(key, hit); // most recently used last
+  return hit;
 }
-const mercPx = (lat, lng, z) => {
-  const n = TS * 2 ** z, s = Math.sin(Math.max(-85.05, Math.min(85.05, lat)) * RAD);
-  return { x: (lng + 180) / 360 * n, y: (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * n };
-};
-function gridElev(lat, lng) {
-  if (!seed?.grid || !grid?.elev) {
-    // Immediate synchronous fallback before dem.png finishes decoding
-    const t = Math.max(0, Math.min(1, (lng - 6.8652) / (7.6586 - 6.8652 || 1)));
-    return 2400 - 600 * Math.sin(Math.PI * t) + 350 * Math.cos(3 * Math.PI * t);
+// Map tiles go through a small queue so that panning never floods the network;
+// only tiles of the current view stay queued.
+let queue = [], running = 0;
+function pump() {
+  while (running < 8 && queue.length) {
+    const [z, x, y] = queue.shift();
+    running++;
+    getTile(z, x, y).catch(() => {}).finally(() => { running--; pump(); });
   }
+}
+// Web Mercator in world units: x and y run 0..1, y southwards.
+const MAXLAT = 85.0511;
+const mercX = (lng) => (lng + 180) / 360;
+const mercY = (lat) => { const s = Math.sin(Math.max(-MAXLAT, Math.min(MAXLAT, lat)) * RAD); return 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI); };
+const mercLat = (y) => Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) / RAD;
+const mercPx = (lat, lng, z) => { const n = TS * 2 ** z; return { x: mercX(lng) * n, y: mercY(lat) * n }; };
+function gridElev(lat, lng) {
   const { width: W, height: H, resDeg: r, west, north } = seed.grid, e = grid.elev;
   const fx = (lng - west) / r - 0.5, fy = (north - lat) / r - 0.5, x0 = Math.floor(fx), y0 = Math.floor(fy), tx = fx - x0, ty = fy - y0;
   const g = (i, j) => e[Math.max(0, Math.min(H - 1, j)) * W + (((i % W) + W) % W)];
   return (g(x0, y0) * (1 - tx) + g(x0 + 1, y0) * tx) * (1 - ty) + (g(x0, y0 + 1) * (1 - tx) + g(x0 + 1, y0 + 1) * tx) * ty;
+}
+function sampleTile(t, px, py) {
+  const fx = Math.max(0, Math.min(TS - 1, px - 0.5)), fy = Math.max(0, Math.min(TS - 1, py - 0.5));
+  const x0 = Math.min(TS - 2, Math.floor(fx)), y0 = Math.min(TS - 2, Math.floor(fy)), tx = fx - x0, ty = fy - y0, e = t.elev, i = y0 * TS + x0;
+  return (e[i] * (1 - tx) + e[i + 1] * tx) * (1 - ty) + (e[i + TS] * (1 - tx) + e[i + TS + 1] * tx) * ty;
+}
+/** Best elevation already in memory: the finest loaded tile, else the 1° grid. */
+function elevHere(lat, lng) {
+  for (let z = Math.min(MAXTZ, Math.ceil(view.z)); z >= 1; z--) {
+    const m = mercPx(lat, lng, z), tx = Math.min(2 ** z - 1, Math.floor(m.x / TS)), ty = Math.min(2 ** z - 1, Math.floor(m.y / TS)), t = tileCache.get(`${z}/${tx}/${ty}`);
+    if (t) return { m: sampleTile(t, m.x - tx * TS, m.y - ty * TS), src: 'z' + z };
+  }
+  return grid ? { m: gridElev(lat, lng), src: '1° grid' } : null;
 }
 function pickZoom(D, pts) {
   let z = D < 5e3 ? 14 : D < 2e4 ? 13 : D < 8e4 ? 12 : D < 3e5 ? 10 : D < 1e6 ? 8 : D < 3e6 ? 6 : 4;
@@ -134,132 +151,165 @@ async function liveElevations(pts, z) {
     const tx = Math.min(n - 1, Math.floor(m.x / TS)), ty = Math.min(n - 1, Math.floor(m.y / TS));
     const k = `${tx}/${ty}`;
     if (!need.has(k)) need.set(k, getTile(z, tx, ty));
-    return { k, px: Math.min(TS - 1, Math.floor(m.x - tx * TS)), py: Math.min(TS - 1, Math.floor(m.y - ty * TS)) };
+    return { k, px: m.x - tx * TS, py: m.y - ty * TS };
   });
   const keys = [...need.keys()], res = await Promise.all(keys.map((k) => need.get(k)));
   const byK = Object.fromEntries(keys.map((k, i) => [k, res[i]]));
-  return loc.map((l) => byK[l.k].elev[l.py * TS + l.px]);
+  return loc.map((l) => sampleTile(byK[l.k], l.px, l.py));
 }
 
 // ----------------------------------------------------------- map & state ---
 const S = { A: null, B: null };
 const map = $('map'), ctx = map.getContext('2d'), tip = $('tip');
+const MAXTZ = 14, MAXZ = 15;
 let W = 0, H = 0, dpr = 1;
-const view = { s: 3, cx: 0, cy: 20 }; // s = css px per degree
-const minS = () => Math.max(W / 360, H / 180);
-const toScr = (lat, lng) => [(lng - view.cx) * view.s + W / 2, (view.cy - lat) * view.s + H / 2];
-const toGeo = (x, y) => ({ lng: (x - W / 2) / view.s + view.cx, lat: view.cy - (y - H / 2) / view.s });
+const view = { z: 1, cx: 0.5, cy: 0.4 }; // zoom level and centre in world units
+const size = () => TS * 2 ** view.z; // css px of the whole world
+const minZ = () => Math.log2(Math.max(W, H, 64) / TS); // the world always fills the panel
+const near = (dx) => dx - Math.round(dx); // shortest way around the globe
+const toScr = (lat, lng) => [near(mercX(lng) - view.cx) * size() + W / 2, (mercY(lat) - view.cy) * size() + H / 2];
+const toGeo = (x, y) => {
+  const wx = view.cx + (x - W / 2) / size();
+  return { lng: (wx - Math.floor(wx)) * 360 - 180, lat: mercLat(view.cy + (y - H / 2) / size()) };
+};
 function clampView() {
-  view.s = Math.max(minS(), Math.min(view.s, 3000));
-  const hw = W / 2 / view.s, hh = H / 2 / view.s;
-  view.cx = hw >= 180 ? 0 : Math.max(-180 + hw, Math.min(180 - hw, view.cx));
-  view.cy = hh >= 90 ? 0 : Math.max(-90 + hh, Math.min(90 - hh, view.cy));
+  view.z = Math.max(minZ(), Math.min(MAXZ, view.z));
+  view.cx -= Math.floor(view.cx);
+  const hh = H / 2 / size();
+  view.cy = hh >= 0.5 ? 0.5 : Math.max(hh, Math.min(1 - hh, view.cy));
 }
 function resize() {
-  dpr = window.devicePixelRatio || 1;
-  const r = map.getBoundingClientRect(); W = r.width; H = r.height;
-  map.width = W * dpr; map.height = H * dpr; clampView(); draw();
+  const r = map.parentElement.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  dpr = window.devicePixelRatio || 1; W = r.width; H = r.height;
+  map.width = Math.round(W * dpr); map.height = Math.round(H * dpr); clampView(); draw();
 }
 let raf = 0;
-const draw = () => { if (!raf) raf = requestAnimationFrame(render); };
+function draw() { if (!raf) raf = requestAnimationFrame(render); }
 function render() {
   raf = 0;
+  if (!W) return;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.fillStyle = '#07090E'; ctx.fillRect(0, 0, W, H);
-  if (!grid) return;
-  const [x0, y0] = toScr(90, -180);
-  ctx.imageSmoothingEnabled = view.s < 6;
-  ctx.drawImage(grid.canvas, x0, y0, 360 * view.s, 180 * view.s);
-  // live tiles overlay when zoomed in
-  let tz = null;
-  if (view.s >= 8 && liveReady) {
-    tz = Math.max(4, Math.min(13, Math.round(Math.log2(360 * view.s / TS))));
-    drawTiles(tz);
-  }
-  // graticule
-  ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(34,211,238,.13)'; ctx.fillStyle = 'rgba(93,107,128,.9)'; ctx.font = '10px ui-monospace,monospace';
-  const step = [90, 30, 10, 5, 2, 1, .5, .2, .1, .05, .02, .01].find((s) => s * view.s < 140 && s * view.s > 28) ?? 30;
-  const tl = toGeo(0, 0), br = toGeo(W, H);
-  ctx.beginPath();
-  for (let lo = Math.ceil(tl.lng / step) * step; lo <= br.lng; lo += step) { const x = Math.round(toScr(0, lo)[0]) + .5; ctx.moveTo(x, 0); ctx.lineTo(x, H); }
-  for (let la = Math.ceil(br.lat / step) * step; la <= tl.lat; la += step) { const y = Math.round(toScr(la, 0)[1]) + .5; ctx.moveTo(0, y); ctx.lineTo(W, y); }
-  ctx.stroke();
-  for (let lo = Math.ceil(tl.lng / step) * step; lo <= br.lng; lo += step) ctx.fillText(+lo.toFixed(2) + '°', toScr(0, lo)[0] + 3, H - 4);
-  for (let la = Math.ceil(br.lat / step) * step; la <= tl.lat; la += step) ctx.fillText(+la.toFixed(2) + '°', 3, toScr(la, 0)[1] - 3);
-  // landmarks
+  const px = size(), left = W / 2 - view.cx * px, top = H / 2 - view.cy * px;
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+  if (grid?.canvas) for (let c = Math.floor(-left / px); c * px + left < W; c++) ctx.drawImage(grid.canvas, left + c * px, top, px, px);
+  drawTiles(left, top, px);
+  drawGraticule();
   ctx.fillStyle = '#fbbf24';
-  for (const l of seed.landmarks) { const [x, y] = toScr(l.lat, l.lng); if (x < -4 || y < -4 || x > W + 4 || y > H + 4) continue; ctx.fillRect(x - 1.5, y - 1.5, 3, 3); }
-  // path
+  for (const l of seed?.landmarks ?? []) { const [x, y] = toScr(l.lat, l.lng); if (x < -4 || y < -4 || x > W + 4 || y > H + 4) continue; ctx.fillRect(x - 1.5, y - 1.5, 3, 3); }
   if (S.A && S.B) {
-    ctx.strokeStyle = '#22d3ee'; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]); ctx.beginPath();
-    const N = 64;
-    for (let i = 0; i <= N; i++) { const p = interpolateGreatCircle(S.A, S.B, i / N), [x, y] = toScr(p.lat, p.lng); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
+    ctx.strokeStyle = '#22d3ee'; ctx.lineWidth = 2; ctx.setLineDash([5, 4]); ctx.beginPath();
+    let prev = null;
+    for (let i = 0; i <= 128; i++) {
+      const p = interpolateGreatCircle(S.A, S.B, i / 128), [x, y] = toScr(p.lat, p.lng);
+      if (prev === null || Math.abs(x - prev) > px / 2) ctx.moveTo(x, y); else ctx.lineTo(x, y); // no streak across the map edge
+      prev = x;
+    }
     ctx.stroke(); ctx.setLineDash([]);
   }
+  ctx.font = 'bold 12px ui-monospace,monospace';
   for (const [p, c, t] of [[S.A, '#22d3ee', 'A'], [S.B, '#fbbf24', 'B']]) {
-    if (!p) continue; const [x, y] = toScr(p.lat, p.lng);
-    ctx.strokeStyle = c; ctx.fillStyle = c; ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.arc(x, y, 6, 0, 7); ctx.moveTo(x - 11, y); ctx.lineTo(x - 3, y); ctx.moveTo(x + 3, y); ctx.lineTo(x + 11, y); ctx.moveTo(x, y - 11); ctx.lineTo(x, y - 3); ctx.moveTo(x, y + 3); ctx.lineTo(x, y + 11); ctx.stroke();
-    ctx.fillText(t, x + 9, y - 8);
+    if (!p) continue;
+    const [x, y] = toScr(p.lat, p.lng);
+    const cross = () => { ctx.beginPath(); ctx.arc(x, y, 6, 0, 7); for (const [a, b] of [[-11, -3], [3, 11]]) { ctx.moveTo(x + a, y); ctx.lineTo(x + b, y); ctx.moveTo(x, y + a); ctx.lineTo(x, y + b); } ctx.stroke(); };
+    ctx.strokeStyle = 'rgba(0,0,0,.7)'; ctx.lineWidth = 4; cross(); ctx.strokeText(t, x + 9, y - 8);
+    ctx.strokeStyle = c; ctx.fillStyle = c; ctx.lineWidth = 2; cross(); ctx.fillText(t, x + 9, y - 8);
   }
-  $('mapinfo').textContent = `${view.s.toFixed(1)} px/° · ${tz ? 'tiles z' + tz : 'grid 1°'}`;
 }
-function drawTiles(z) {
-  const n = 2 ** z, tl = toGeo(0, 0), br = toGeo(W, H);
-  const a = mercPx(Math.min(85, tl.lat), Math.max(-180, tl.lng), z), b = mercPx(Math.max(-85, br.lat), Math.min(179.999, br.lng), z);
-  const xa = Math.max(0, Math.floor(a.x / TS)), xb = Math.min(n - 1, Math.floor(b.x / TS)), ya = Math.max(0, Math.floor(a.y / TS)), yb = Math.min(n - 1, Math.floor(b.y / TS));
-  if ((xb - xa + 1) * (yb - ya + 1) > 90) return;
-  ctx.imageSmoothingEnabled = true;
-  for (let ty = ya; ty <= yb; ty++) for (let tx = xa; tx <= xb; tx++) {
-    getTile(z, tx, ty).catch(() => {});
-    const ready = tileCache.get(`${z}/${tx}/${ty}`);
-    if (!ready) continue;
-    // mercator rows -> equirect strips
-    const lng0 = tx / n * 360 - 180, lng1 = (tx + 1) / n * 360 - 180, SZ = 16;
-    for (let r = 0; r < TS; r += SZ) {
-      const lat = (py) => Math.atan(Math.sinh(Math.PI * (1 - 2 * (ty * TS + py) / (TS * n)))) / RAD;
-      const [sx0, sy0] = toScr(lat(r), lng0), [sx1, sy1] = toScr(lat(r + SZ), lng1);
-      ctx.drawImage(ready.canvas, 0, r, TS, SZ, sx0, sy0, sx1 - sx0 + .5, sy1 - sy0 + .5);
+function drawTiles(left, top, px) {
+  const z = Math.max(1, Math.min(MAXTZ, Math.round(view.z + Math.log2(Math.min(2, dpr)) / 2))), n = 2 ** z, s = px / n, want = [];
+  const y0 = Math.max(0, Math.floor(-top / s)), y1 = Math.min(n - 1, Math.floor((H - top) / s));
+  for (let ty = y0; ty <= y1; ty++) for (let c = Math.floor(-left / s); c * s + left < W; c++) {
+    const tx = ((c % n) + n) % n, key = `${z}/${tx}/${ty}`, x = left + c * s, y = top + ty * s;
+    if (!tileCache.has(key) && !tiles.has(key) && Date.now() - (failed.get(key) ?? -Infinity) > RETRY_MS) want.push([z, tx, ty, Math.hypot(x + s / 2 - W / 2, y + s / 2 - H / 2)]);
+    for (let u = 0; u <= Math.min(z - 1, 5); u++) { // own tile, else the sharpest parent in memory
+      const t = tileCache.get(`${z - u}/${tx >> u}/${ty >> u}`);
+      if (!t) continue;
+      if (!u) getTile(z, tx, ty); // keep what is on screen in the cache
+      const w = TS / 2 ** u;
+      ctx.drawImage(t.canvas, (tx % 2 ** u) * w, (ty % 2 ** u) * w, w, w, x, y, s + 0.6, s + 0.6);
+      break;
     }
   }
+  queue = want.sort((a, b) => a[3] - b[3]);
+  pump();
 }
-// pointer interaction
-let drag = null;
-map.addEventListener('pointerdown', (e) => { map.setPointerCapture(e.pointerId); drag = { x: e.clientX, y: e.clientY, cx: view.cx, cy: view.cy, moved: 0 }; });
+function drawGraticule() {
+  const perDeg = size() / 360, step = [30, 10, 5, 2, 1, .5, .2, .1, .05, .02, .01, .005, .002, .001].findLast((g) => g * perDeg >= 70) ?? 30;
+  const dg = Math.max(0, -Math.floor(Math.log10(step))), tl = toGeo(0, 0), br = toGeo(W, H);
+  const lng0 = (view.cx - W / 2 / size()) * 360 - 180, lng1 = lng0 + W / perDeg;
+  ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(200,235,255,.13)'; ctx.font = '10px ui-monospace,monospace';
+  const label = (t, x, y) => { ctx.strokeStyle = 'rgba(0,0,0,.6)'; ctx.lineWidth = 3; ctx.strokeText(t, x, y); ctx.fillStyle = 'rgba(200,214,232,.9)'; ctx.fillText(t, x, y); };
+  const xs = [], ys = [];
+  for (let i = Math.ceil(lng0 / step); i * step <= lng1; i++) xs.push([(i * step - lng0) * perDeg, ((i * step + 540) % 360 + 360) % 360 - 180]);
+  for (let i = Math.ceil(br.lat / step); i * step <= tl.lat; i++) ys.push([toScr(i * step, 0)[1], i * step]);
+  ctx.beginPath();
+  for (const [x] of xs) { ctx.moveTo(Math.round(x) + .5, 0); ctx.lineTo(Math.round(x) + .5, H); }
+  for (const [y] of ys) { ctx.moveTo(0, Math.round(y) + .5); ctx.lineTo(W, Math.round(y) + .5); }
+  ctx.stroke();
+  for (const [x, v] of xs) if (x > 34) label(v.toFixed(dg) + '°', x + 3, H - 5);
+  for (const [y, v] of ys) if (y > 12 && y < H - 18) label(v.toFixed(dg) + '°', 3, y - 3);
+}
+
+// pointer interaction: one finger or the mouse pans, two fingers zoom, a tap sets a point
+const fingers = new Map();
+let gesture = null, lastTap = null;
+const local = (e) => { const r = map.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+function startGesture(moved) {
+  const f = [...fingers.values()];
+  gesture = f.length ? { x: f.reduce((a, p) => a + p.x, 0) / f.length, y: f.reduce((a, p) => a + p.y, 0) / f.length, d: f.length > 1 ? Math.hypot(f[0].x - f[1].x, f[0].y - f[1].y) : 0, moved } : null;
+}
+map.addEventListener('pointerdown', (e) => {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  try { map.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
+  fingers.set(e.pointerId, local(e)); startGesture(fingers.size > 1 ? 99 : 0); tip.hidden = true;
+});
 map.addEventListener('pointermove', (e) => {
-  const r = map.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
-  if (drag) {
-    const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.moved = Math.max(drag.moved, Math.hypot(dx, dy));
-    view.cx = drag.cx - dx / view.s; view.cy = drag.cy + dy / view.s; clampView(); draw();
+  const p = local(e);
+  if (fingers.has(e.pointerId)) {
+    fingers.set(e.pointerId, p);
+    const was = gesture, travelled = was.moved; startGesture(0);
+    gesture.moved = travelled + Math.hypot(gesture.x - was.x, gesture.y - was.y);
+    if (gesture.moved < 5) return;
+    if (was.d > 8 && gesture.d > 8) zoomAt(gesture.d / was.d, was.x, was.y);
+    view.cx -= (gesture.x - was.x) / size(); view.cy -= (gesture.y - was.y) / size(); clampView(); draw();
+    return;
   }
-  const g = toGeo(mx, my); let near = null, bd = 64;
-  for (const l of seed.landmarks) { const [x, y] = toScr(l.lat, l.lng), d = (x - mx) ** 2 + (y - my) ** 2; if (d < bd) { bd = d; near = l; } }
-  if (near) { tip.hidden = false; tip.textContent = `${near.name} · ${near.elevationM} m`; tip.style.left = Math.min(W - 150, mx + 12) + 'px'; tip.style.top = (my + 12) + 'px'; } else tip.hidden = true;
-  if (Math.abs(g.lat) <= 90 && Math.abs(g.lng) <= 180) $('mapinfo').textContent = `${g.lat.toFixed(3)}, ${g.lng.toFixed(3)} · ~${Math.round(gridElev(g.lat, g.lng))} m`;
+  let hit = null, bd = 64;
+  for (const l of seed?.landmarks ?? []) { const [x, y] = toScr(l.lat, l.lng), d = (x - p.x) ** 2 + (y - p.y) ** 2; if (d < bd) { bd = d; hit = l; } }
+  tip.hidden = !hit;
+  if (hit) { tip.textContent = `${hit.name} · ${hit.elevationM} m`; tip.style.left = Math.max(4, Math.min(W - tip.offsetWidth - 4, p.x + 12)) + 'px'; tip.style.top = Math.min(H - 26, p.y + 12) + 'px'; }
+  const g = toGeo(p.x, p.y), el = elevHere(g.lat, g.lng);
+  $('mapinfo').textContent = `${g.lat.toFixed(3)}, ${g.lng.toFixed(3)}${el ? ` · ${Math.round(el.m)} m (${el.src})` : ''}`;
 });
+map.addEventListener('pointerleave', () => { tip.hidden = true; });
 map.addEventListener('pointerup', (e) => {
-  const moved = drag?.moved ?? 99; drag = null;
-  if (moved < 4) {
-    const r = map.getBoundingClientRect(), g = toGeo(e.clientX - r.left, e.clientY - r.top);
-    if (Math.abs(g.lat) > 90 || Math.abs(g.lng) > 180) return;
-    const p = { lat: +g.lat.toFixed(5), lng: +g.lng.toFixed(5) };
-    if (!S.A || S.B) { S.A = p; S.B = null; } else S.B = p;
-    syncInputs(); update();
-  }
+  if (!fingers.delete(e.pointerId)) return;
+  const moved = gesture?.moved ?? 99; startGesture(99);
+  if (moved >= 5) return;
+  const p = local(e), now = performance.now();
+  if (lastTap && now - lastTap.t < 350 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 24) { lastTap = null; zoomAt(2, p.x, p.y); return; } // double tap zooms, it never sets B onto A
+  lastTap = { t: now, ...p };
+  const g = toGeo(p.x, p.y), q = { lat: +g.lat.toFixed(5), lng: +g.lng.toFixed(5) };
+  if (!S.A || S.B) { S.A = q; S.B = null; } else S.B = q;
+  $('preset').value = ''; syncInputs(); update();
 });
+map.addEventListener('pointercancel', (e) => { fingers.delete(e.pointerId); startGesture(99); });
 function zoomAt(f, mx = W / 2, my = H / 2) {
-  const g = toGeo(mx, my); view.s *= f; clampView();
-  view.cx = g.lng - (mx - W / 2) / view.s; view.cy = g.lat + (my - H / 2) / view.s; clampView(); draw();
+  const wx = view.cx + (mx - W / 2) / size(), wy = view.cy + (my - H / 2) / size();
+  view.z = Math.max(minZ(), Math.min(MAXZ, view.z + Math.log2(f)));
+  view.cx = wx - (mx - W / 2) / size(); view.cy = wy - (my - H / 2) / size(); clampView(); draw();
 }
-map.addEventListener('wheel', (e) => { e.preventDefault(); const r = map.getBoundingClientRect(); zoomAt(Math.exp(-e.deltaY * .0015), e.clientX - r.left, e.clientY - r.top); }, { passive: false });
+map.addEventListener('wheel', (e) => { e.preventDefault(); const p = local(e); zoomAt(Math.exp(-Math.max(-200, Math.min(200, e.deltaMode ? e.deltaY * 30 : e.deltaY)) * .0025), p.x, p.y); }, { passive: false });
 map.addEventListener('keydown', (e) => {
-  const st = 40 / view.s, m = { ArrowLeft: [-st, 0], ArrowRight: [st, 0], ArrowUp: [0, st], ArrowDown: [0, -st] }[e.key];
+  const st = 60 / size(), m = { ArrowLeft: [-st, 0], ArrowRight: [st, 0], ArrowUp: [0, -st], ArrowDown: [0, st] }[e.key];
   if (m) { view.cx += m[0]; view.cy += m[1]; clampView(); draw(); e.preventDefault(); }
   else if (e.key === '+' || e.key === '=') zoomAt(1.5); else if (e.key === '-') zoomAt(1 / 1.5);
 });
 $('zin').onclick = () => zoomAt(1.6); $('zout').onclick = () => zoomAt(1 / 1.6);
-$('zreset').onclick = () => { view.s = 0; view.cx = 0; view.cy = 20; clampView(); draw(); };
-addEventListener('resize', resize);
+$('zreset').onclick = () => { view.z = 0; view.cx = 0.5; view.cy = 0.4; clampView(); draw(); };
+new ResizeObserver(resize).observe(map.parentElement);
 
 // ----------------------------------------------------------- inputs/model ---
 const PRESETS = {
@@ -274,10 +324,12 @@ $('preset').onchange = (e) => {
   S.A = { lat: p[0], lng: p[1] }; S.B = { lat: p[2], lng: p[3] }; syncInputs(); fitPath(); update();
 };
 function fitPath() {
-  const { samples } = samplePolyline([S.A, S.B], 24);
-  const la = samples.map((p) => p.lat), lo = samples.map((p) => p.lng);
-  const dLa = Math.max(...la) - Math.min(...la), dLo = Math.max(...lo) - Math.min(...lo);
-  view.s = Math.min(W / (dLo * 1.6 || 1), H / (dLa * 1.6 || 1), 600); view.cx = (Math.max(...lo) + Math.min(...lo)) / 2; view.cy = (Math.max(...la) + Math.min(...la)) / 2; clampView(); draw();
+  if (!S.A || !S.B || !W) return;
+  const { samples } = samplePolyline([S.A, S.B], 48);
+  const x0 = mercX(samples[0].lng), xs = samples.map((p) => x0 + near(mercX(p.lng) - x0)), ys = samples.map((p) => mercY(p.lat));
+  const [xa, xb, ya, yb] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  view.z = Math.min(13, Math.log2(Math.min((W - 90) / Math.max(1e-9, xb - xa), (H - 90) / Math.max(1e-9, yb - ya)) / TS));
+  view.cx = (xa + xb) / 2; view.cy = (ya + yb) / 2; clampView(); draw();
 }
 function syncInputs() {
   for (const [p, a] of [[S.A, 'a'], [S.B, 'b']]) { $(a + 'lat').value = p ? p.lat : ''; $(a + 'lng').value = p ? p.lng : ''; }
@@ -287,46 +339,40 @@ for (const id of ['alat', 'alng', 'blat', 'blng']) $(id).addEventListener('chang
     const lat = parseFloat($(a + 'lat').value), lng = parseFloat($(a + 'lng').value);
     if (Math.abs(lat) <= 90 && Math.abs(lng) <= 180) S[a.toUpperCase()] = { lat, lng };
   }
-  update();
+  $('preset').value = ''; syncInputs(); fitPath(); update();
 });
-for (const id of ['ah', 'bh', 'curv', 'k', 'n']) $(id).addEventListener('input', () => { $('kout').value = $('k').value; $('nout').value = $('n').value; update(id === 'n'); });
+for (const id of ['ah', 'bh', 'curv', 'k', 'n']) $(id).addEventListener('input', () => { $('kout').value = $('k').value; $('nout').value = $('n').value; update(); });
+$('swap').onclick = () => {
+  if (!S.A || !S.B) return;
+  [S.A, S.B] = [S.B, S.A]; [$('ah').value, $('bh').value] = [$('bh').value, $('ah').value];
+  $('preset').value = ''; syncInputs(); update();
+};
 
 // ------------------------------------------------------------ profile calc ---
-let cached = null, token = 0, liveTimer = 0;
-function update(resample = true) {
+let cached = null, token = 0;
+/** Shows the result for A and B. The verdict waits for the terrain tiles; the coarse 1° grid only steps in when they fail. */
+async function update() {
   draw();
-  if (!S.A || !S.B) { $('status').textContent = 'pick A and B'; return; }
-  const my = ++token, n = +$('n').value;
-  const key = `${S.A.lat},${S.A.lng},${S.B.lat},${S.B.lng},${n},${Boolean(grid)},${liveReady}`;
-  if (!cached || cached.key !== key) {
-    const { samples, totalM } = samplePolyline([S.A, S.B], n);
-    const ground = samples.map((p) => gridElev(p.lat, p.lng));
-    cached = { key, samples, totalM, ground, src: 'grid', z: null };
-    setBadge('off', 'OFFLINE 1° DEM');
-    analyse();
-
-    if (grid && liveReady) {
-      clearTimeout(liveTimer);
-      const z = pickZoom(totalM, samples);
-      liveTimer = setTimeout(() => {
-        if (my !== token) return;
-        liveElevations(samples, z)
-          .then((liveGround) => {
-            if (my !== token) return;
-            cached = { key, samples, totalM, ground: liveGround, src: 'live', z, cur: cached?.cur ?? null };
-            setBadge('', `LIVE TILES z${z}`);
-            analyse();
-          })
-          .catch(() => {
-            if (my !== token) return;
-            setBadge('off', 'OFFLINE 1° DEM');
-          });
-      }, 50);
-    }
-    return;
+  const my = ++token;
+  if (!S.A || !S.B) { cached = null; clearResult(S.A ? 'now pick B on the map' : 'pick A on the map'); return; }
+  const n = +$('n').value, key = [S.A.lat, S.A.lng, S.B.lat, S.B.lng, n].join();
+  if (cached?.key === key) { showBadge(); analyse(); return; }
+  const { samples, totalM } = samplePolyline([S.A, S.B], n), z = pickZoom(totalM, samples);
+  setBadge('busy', 'LOADING TERRAIN'); $('status').textContent = '…'; $('status').className = 'mono verdict'; $('profile').classList.add('busy');
+  let next;
+  try { next = { key, samples, totalM, ground: await liveElevations(samples, z), src: 'live', z }; } catch {
+    // key null: try the live tiles again on the next change
+    if (grid) next = { key: null, samples, totalM, ground: samples.map((p) => gridElev(p.lat, p.lng)), src: 'grid', z: null };
   }
-  setBadge(cached.src === 'live' ? '' : 'off', cached.src === 'live' ? `LIVE TILES z${cached.z}` : 'OFFLINE 1° DEM');
-  analyse();
+  if (my !== token) return;
+  $('profile').classList.remove('busy');
+  if (!next) { cached = null; setBadge('off', 'NO TERRAIN DATA'); clearResult('terrain data could not be loaded'); return; }
+  cached = next; showBadge(); analyse();
+}
+const showBadge = () => (cached.src === 'live' ? setBadge('', `LIVE TILES z${cached.z}`) : setBadge('off', 'OFFLINE · ROUGH 1° GRID'));
+function clearResult(hint) {
+  $('status').textContent = hint; $('status').className = 'mono verdict'; $('readout').replaceChildren(); $('sr').textContent = hint;
+  $('svg').replaceChildren(); $('profile').classList.remove('busy'); $('cursor').textContent = hint;
 }
 function setBadge(cls, t) { const b = $('badge'); b.className = 'badge ' + cls; b.textContent = t; }
 
@@ -351,35 +397,38 @@ function analyse() {
     if (dd > 0) grade = Math.max(grade, Math.abs(dh / dd) * 100);
   }
   const vis = maxObs <= 0, f = (v, u = 'm', dg = 0) => v.toFixed(dg) + ' ' + u;
-  const stEl = $('status'); stEl.textContent = vis ? 'VISIBLE' : 'BLOCKED'; stEl.className = 'mono verdict ' + (vis ? 'vis' : 'blk');
+  const stEl = $('status'); stEl.textContent = (vis ? 'VISIBLE' : 'BLOCKED') + (cached.src === 'live' ? '' : ' (ROUGH)'); stEl.className = 'mono verdict ' + (vis ? 'vis' : 'blk');
   const rows = [['distance', f(D / 1000, 'km', 2)], ['elev A / B', `${Math.round(g[0])} / ${Math.round(g[N - 1])} m`],
     ['gain / loss', `+${Math.round(gain)} / −${Math.round(loss)} m`], ['min / max', `${Math.round(Math.min(...gr))} / ${Math.round(Math.max(...gr))} m`],
     ['max grade', f(grade, '%', 1)], ['max obstruction', f(Math.max(0, maxObs), 'm', 1)], ['first block', first === null ? '—' : f(P[first].distanceM / 1000, 'km', 2)],
-    ['horizon (A eye)', f(horizonM(eyeA, k) / 1000, 'km', 1)], ['curvature drop', f(curv ? D * D / (8 * Re) : 0, 'm', 1)]];
+    ['horizon (A eye)', f(horizonM(eyeA, k) / 1000, 'km', 1)], ['curvature drop', f(curv ? D * D / (2 * Re) : 0, 'm', 1)]];
   $('readout').innerHTML = rows.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join('');
   $('sr').textContent = `${vis ? 'Visible' : 'Blocked'}, distance ${(D / 1000).toFixed(1)} kilometres, max obstruction ${Math.max(0, maxObs).toFixed(0)} metres.`;
+  $('cursor').textContent = 'hover / ←→ to probe'; $('cursor').style.color = '';
   cached.prof = prof; cached.eyeA = eyeA; cached.eyeB = eyeB; cached.cur = cached.cur ?? null;
   drawProfile();
 }
 
-const VW = 1000, VH = 340, ML = 50, MR = 12, MT = 14, MB = 24;
+let VW = 1000, VH = 340; // follows the panel, so labels are never squeezed
+const ML = 50, MR = 12, MT = 14, MB = 24;
 function niceStep(r, t) { const raw = r / t, m = 10 ** Math.floor(Math.log10(raw)), f = raw / m; return (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * m; }
 function drawProfile() {
   const c = cached, svg = $('svg'), D = c.totalM, pr = c.prof, N = pr.length;
+  VW = Math.max(260, svg.clientWidth); VH = Math.max(180, svg.clientHeight);
+  svg.setAttribute('viewBox', `0 0 ${VW} ${VH}`);
   let lo = Math.min(...pr.map((p) => p.g)), hi = Math.max(...pr.map((p) => p.top), c.eyeA, c.eyeB);
   const pad = Math.max(10, (hi - lo) * .08); lo -= pad; hi += pad;
   const X = (d) => ML + (D > 0 ? d / D : 0) * (VW - ML - MR), Y = (e) => MT + (1 - (e - lo) / (hi - lo)) * (VH - MT - MB);
   c.X = X; c.Y = Y;
   let s = '';
-  const ys = niceStep(hi - lo, 6), xs = niceStep(Math.max(0.01, D / 1000), 8);
+  const ys = niceStep(hi - lo, 6), xs = niceStep(Math.max(0.01, D / 1000), Math.max(3, Math.min(8, VW / 110)));
   for (let e = Math.ceil(lo / ys) * ys; e <= hi; e += ys) s += `<line x1="${ML}" x2="${VW - MR}" y1="${Y(e)}" y2="${Y(e)}" stroke="#1a2433"/><text x="${ML - 4}" y="${Y(e) + 3}" text-anchor="end">${Math.round(e)}</text>`;
   for (let d = 0; d <= D / 1000 + 1e-9; d += xs) s += `<line x1="${X(d * 1000)}" x2="${X(d * 1000)}" y1="${MT}" y2="${VH - MB}" stroke="#1a2433"/><text x="${X(d * 1000)}" y="${VH - 8}" text-anchor="middle">${+d.toFixed(2)} km</text>`;
   const top = pr.map((p) => `${X(p.d).toFixed(1)},${Y(p.top).toFixed(1)}`).join(' ');
   s += `<polygon points="${X(0)},${Y(lo)} ${top} ${X(D)},${Y(lo)}" fill="rgba(34,211,238,.10)"/><polyline points="${top}" fill="none" stroke="#22d3ee" stroke-width="1.4" vector-effect="non-scaling-stroke"/>`;
-  if (c.prof[0].bulge === 0 && pr.some((p) => p.bulge) === false) { /* flat earth: nothing extra */ }
   s += `<line x1="${X(0)}" y1="${Y(c.eyeA)}" x2="${X(D)}" y2="${Y(c.eyeB)}" stroke="#fbbf24" stroke-width="1.4" vector-effect="non-scaling-stroke"/>`;
   s += `<line x1="${X(0)}" y1="${Y(pr[0].g)}" x2="${X(0)}" y2="${Y(c.eyeA)}" stroke="#22d3ee" stroke-width="3" vector-effect="non-scaling-stroke"/><line x1="${X(D)}" y1="${Y(pr[N - 1].g)}" x2="${X(D)}" y2="${Y(c.eyeB)}" stroke="#fbbf24" stroke-width="3" vector-effect="non-scaling-stroke"/>`;
-  s += `<text x="${X(0) + 5}" y="${MT + 10}" style="fill:#22d3ee">A</text><text x="${X(D) - 12}" y="${MT + 10}" style="fill:#fbbf24">B</text>`;
+  s += `<text x="${X(0) + 5}" y="${MT + 10}" class="ta">A</text><text x="${X(D) - 12}" y="${MT + 10}" class="tb">B</text>`;
   for (let i = 1; i < N - 1; i++) if (pr[i].clr < 0) s += `<line x1="${X(pr[i].d)}" x2="${X(pr[i].d)}" y1="${Y(pr[i].sight)}" y2="${Y(pr[i].top)}" stroke="#ff4d4d" stroke-opacity=".55" vector-effect="non-scaling-stroke"/>`;
   s += `<g id="cur"></g>`;
   svg.innerHTML = s;
@@ -397,6 +446,7 @@ function probe(i) {
   $('cursor').style.color = p.clr < 0 ? '#ff4d4d' : '';
 }
 const svgEl = $('svg');
+new ResizeObserver(() => { if (cached?.prof) drawProfile(); }).observe(svgEl);
 svgEl.addEventListener('pointermove', (e) => {
   if (!cached?.prof) return;
   const r = svgEl.getBoundingClientRect(), vx = (e.clientX - r.left) / r.width * VW;
@@ -404,28 +454,24 @@ svgEl.addEventListener('pointermove', (e) => {
 });
 svgEl.addEventListener('keydown', (e) => {
   if (!cached?.prof) return; const d = { ArrowLeft: -1, ArrowRight: 1, PageDown: 10, PageUp: -10, Home: -1e6, End: 1e6 }[e.key];
-  if (d !== undefined) { probe((cached.cur ?? 0) + (e.key === 'PageUp' ? -10 : d)); e.preventDefault(); }
+  if (d !== undefined) { probe((cached.cur ?? 0) + d); e.preventDefault(); }
 });
 
 // ------------------------------------------------------------------- init ---
-// Synchronous 0ms render before any await so headless browsers immediately see rendered SVG geometry
-(() => {
-  const defKey = Object.keys(PRESETS)[1];
-  const p = PRESETS[defKey];
-  $('preset').value = defKey;
-  S.A = { lat: p[0], lng: p[1] };
-  S.B = { lat: p[2], lng: p[3] };
-  syncInputs();
-  update();
-})();
+const START = 'Mont Blanc → Matterhorn';
+$('preset').value = START;
+S.A = { lat: PRESETS[START][0], lng: PRESETS[START][1] }; S.B = { lat: PRESETS[START][2], lng: PRESETS[START][3] };
+syncInputs(); resize(); fitPath(); update();
 
-(async function init() {
+(async function loadGrid() {
   try {
-    seed = await (await fetch('data/seed.json')).json();
-    const im = await loadImg('data/dem.png');
-    grid = decode(im, seed.grid.width, seed.grid.height);
-  } catch (e) { $('mapinfo').textContent = 'failed to load data: ' + e.message; return; }
-  resize();
-  fitPath();
-  update();
+    const meta = await (await fetch('data/seed.json')).json();
+    const elev = decodeElev(await loadImg('data/dem.png'), meta.grid.width, meta.grid.height);
+    seed = meta; grid = { elev };
+    const N = 720; // Mercator picture of the 1° grid, shown until tiles arrive
+    const lats = Array.from({ length: N }, (_, y) => mercLat((y + 0.5) / N));
+    grid.canvas = paint(N, N, (x, y) => gridElev(lats[y], (x + 0.5) / N * 360 - 180));
+    draw();
+    if (!cached) update();
+  } catch (e) { $('mapinfo').textContent = 'offline grid unavailable: ' + e.message; }
 })();

@@ -11,31 +11,34 @@ Zero-dependency global **elevation**, **elevation profiles**, **terrain slope & 
 ## Quick start
 
 ```bash
+git clone https://github.com/Shadojus/open-elevation-terrain.git
+cd open-elevation-terrain
+
 # CLI (Node >= 22.5; offline 1° grid by default, --live for AWS Terrain Tiles)
-npx @shadojus/open-elevation-terrain elevation 27.9881 86.925 --live
-npx @shadojus/open-elevation-terrain profile 45.8326,6.8652 45.9764,7.6586 --samples 64 --live
-npx @shadojus/open-elevation-terrain slope 45.9764 7.6586 --live
-npx @shadojus/open-elevation-terrain los 19.8207,-155.4681 19.4753,-155.6083 --live
-npx @shadojus/open-elevation-terrain landmarks --near 47.27,11.40 --limit 5
+node src/cli.mjs elevation 27.9881 86.925 --live
+node src/cli.mjs profile 45.8326,6.8652 45.9764,7.6586 --samples 64 --live
+node src/cli.mjs slope 45.9764 7.6586 --live
+node src/cli.mjs los 19.8207,-155.4681 19.4753,-155.6083 --live
+node src/cli.mjs landmarks --near 47.27,11.40 --limit 5
 
 # Persist fetched tiles/points to SQLite so later runs stay fast and offline
-npx @shadojus/open-elevation-terrain elevation 47.4211 10.9853 --live --cache terrain.sqlite
+node src/cli.mjs elevation 47.4211 10.9853 --live --cache terrain.sqlite
 
 # REST API on 127.0.0.1:8787
-npx @shadojus/open-elevation-terrain serve
+node src/cli.mjs serve
 curl "http://localhost:8787/v1/los?from_lat=45.8326&from_lng=6.8652&to_lat=45.9764&to_lng=7.6586"
 
 # MCP (stdio, JSON-RPC 2.0, protocolVersion 2024-11-05)
-npx @shadojus/open-elevation-terrain --mcp
+node src/cli.mjs --mcp
 ```
 
 MCP client config:
 
 ```json
-{ "mcpServers": { "elevation-terrain": { "command": "npx", "args": ["-y", "@shadojus/open-elevation-terrain", "--mcp"] } } }
+{ "mcpServers": { "elevation-terrain": { "command": "node", "args": ["/absolute/path/to/open-elevation-terrain/src/cli.mjs", "--mcp"] } } }
 ```
 
-Library (Node ESM):
+Library (Node ESM), after `npm install /path/to/open-elevation-terrain`:
 
 ```js
 import {
@@ -72,7 +75,7 @@ $$\text{elevation\_m} = \left(R \cdot 256 + G + \frac{B}{256}\right) - 32768$$
 
 giving `[−32 768 m, +32 768 m)` at `1/256 m` (`3.9 mm`) vertical precision — covering Challenger Deep through Everest in one unsigned 24-bit integer without no-data sentinels.
 
-`src/terrarium.mjs` (and `python/shadojus_elevation_terrain/png.py`) parses PNG `IHDR`/`PLTE`/`tRNS`/`IDAT`/`IEND` chunks, verifies CRC-32, inflates the `IDAT` stream with `node:zlib` `inflateSync` (`zlib.decompress` in Python) and reconstructs all five PNG scanline filters (`None`, `Sub`, `Up`, `Average`, `Paeth`). `encodeTerrarium` / `decodeTerrarium` round-trip arbitrary elevation rasters without touching native bindings or npm packages.
+`src/terrarium.mjs` (and `python/shadojus_elevation_terrain/png.py`) parses PNG `IHDR`/`PLTE`/`tRNS`/`IDAT`/`IEND` chunks, verifies CRC-32, inflates the `IDAT` stream with `node:zlib` `inflateSync` (`zlib` in Python) and reconstructs all five PNG scanline filters (`None`, `Sub`, `Up`, `Average`, `Paeth`). `encodeTerrarium` / `decodeTerrarium` round-trip arbitrary elevation rasters without touching native bindings or npm packages.
 
 ### Offline grid & landmarks
 
@@ -99,7 +102,16 @@ $$b(d) = \frac{d\,(D - d)}{2\,R_e}$$
 | Python package | `python/` (`shadojus-elevation-terrain`) | Pure Python `>= 3.9` stdlib (`zlib`, `urllib`), CLI `shadojus-elevation` |
 | Web visualizer | `docs/` | Static GitHub Pages app (`#07090E`), world DEM canvas + live tile overlay + SVG LOS cross-section |
 
-Upstream network requests in `live` mode are gated by `assertAllowedUrl`: HTTPS only, host `s3.amazonaws.com`, path prefix `/elevation-tiles-prod/terrarium/`.
+Upstream network requests in `live` mode are gated by `assertAllowedUrl`: HTTPS only, host `s3.amazonaws.com`, path prefix `/elevation-tiles-prod/terrarium/`, no redirects.
+
+### Limits
+
+- Tiles are capped at 4 MiB and 1024 × 1024 px, and a PNG is never inflated past the size its header announces.
+- One profile or line of sight reads at most 48 live tiles; longer paths automatically use a coarser zoom. At most 16 tile downloads run at once.
+- A line of sight is always judged on at least 16 terrain samples. Missing or malformed numbers are errors and never count as 0.
+- The SQLite cache keeps the newest 10,000 tiles and 200,000 points (`maxDiskTiles`, `maxDiskPoints`).
+- `serve` listens on `127.0.0.1` and allows 120 requests per minute and client (a live request counts as 5). Put a reverse proxy with TLS in front before exposing it.
+- The MCP server speaks stdio only. It opens no port, runs no commands and reads no files besides the bundled data and the cache file you name.
 
 ## Development
 

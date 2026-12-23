@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { realpathSync } from 'node:fs';
 import {
   VERSION, getElevation, elevationProfile, terrainSlope, lineOfSight,
-  listLandmarks, nearestLandmarks, loadSources, LANDMARK_KINDS, TileCache, MAX_ZOOM,
+  listLandmarks, nearestLandmarks, loadSources, toNumber, LANDMARK_KINDS, TileCache, MAX_ZOOM,
 } from './index.mjs';
 
 export const PROTOCOL_VERSION = '2024-11-05';
@@ -29,7 +29,7 @@ export const TOOLS = [
   {
     name: 'compute_terrain_slope',
     description: 'Terrain slope (degrees and %) and aspect (compass direction the slope faces) using Horn\'s 3×3 method.',
-    inputSchema: { type: 'object', properties: { lat: latP, lng: lngP, spacing_m: { type: 'number', minimum: 1 }, live: liveP, zoom: zoomP }, required: ['lat', 'lng'] },
+    inputSchema: { type: 'object', properties: { lat: latP, lng: lngP, spacing_m: { type: 'number', minimum: 1, maximum: 200_000 }, live: liveP, zoom: zoomP }, required: ['lat', 'lng'] },
   },
   {
     name: 'check_line_of_sight',
@@ -38,8 +38,8 @@ export const TOOLS = [
       type: 'object',
       properties: {
         observer: pointP, target: pointP,
-        observer_height_m: { type: 'number', minimum: 0, default: 2 }, target_height_m: { type: 'number', minimum: 0, default: 2 },
-        refraction_k: { type: 'number', minimum: 0, maximum: 0.99, default: 0.13 }, samples: { type: 'integer', minimum: 2, maximum: 512, default: 48 },
+        observer_height_m: { type: 'number', minimum: 0, maximum: 100_000, default: 2 }, target_height_m: { type: 'number', minimum: 0, maximum: 100_000, default: 2 },
+        refraction_k: { type: 'number', minimum: 0, maximum: 0.99, default: 0.13 }, samples: { type: 'integer', minimum: 16, maximum: 512, default: 48 },
         include_profile: { type: 'boolean', default: false }, live: liveP, zoom: zoomP,
       },
       required: ['observer', 'target'],
@@ -67,23 +67,26 @@ export const TOOLS = [
   },
 ];
 
+const capSamples = (v, d) => Math.min(512, toNumber(v ?? d)); // NaN is rejected by the library
+
 export function createHandler({ fetchImpl, cache = new TileCache() } = {}) {
   const text = (obj, isError = false) => ({ content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }], ...(isError ? { isError: true } : {}) });
-  const callTool = async (name, a = {}) => {
-    const o = { live: !!a.live, zoom: a.zoom, fetchImpl, cache };
+  const callTool = async (name, a) => {
+    if (typeof a !== 'object' || Array.isArray(a)) return text({ error: 'arguments must be an object' }, true);
+    const o = { live: a.live === true, zoom: a.zoom, fetchImpl, cache };
     try {
       switch (name) {
         case 'get_point_elevation': return text(await getElevation(a.lat, a.lng, o));
         case 'compute_elevation_profile': {
           if (!Array.isArray(a.points) || a.points.length > 100) return text({ error: 'points must be an array of 2..100 {lat,lng}' }, true);
-          const r = await elevationProfile(a.points, { ...o, samples: Math.min(512, a.samples ?? 32) });
+          const r = await elevationProfile(a.points, { ...o, samples: capSamples(a.samples, 32) });
           return text(r);
         }
         case 'compute_terrain_slope': return text(await terrainSlope(a.lat, a.lng, { ...o, spacingM: a.spacing_m }));
         case 'check_line_of_sight': {
           const r = await lineOfSight(a.observer, a.target, {
             ...o, observerHeightM: a.observer_height_m ?? 2, targetHeightM: a.target_height_m ?? 2,
-            refractionK: a.refraction_k ?? 0.13, samples: Math.min(512, a.samples ?? 48),
+            refractionK: a.refraction_k ?? 0.13, samples: capSamples(a.samples, 48),
           });
           if (!a.include_profile) r.profile = `${r.profile.length} samples (set include_profile: true to return them)`;
           return text(r);
@@ -105,6 +108,7 @@ export function createHandler({ fetchImpl, cache = new TileCache() } = {}) {
   };
   return async function handle(msg) {
     if (!msg || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') return { jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32600, message: 'Invalid Request' } };
+    if (msg.id !== undefined && msg.id !== null && !['string', 'number'].includes(typeof msg.id)) return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
     const isNote = msg.id === undefined || msg.id === null;
     const ok = (result) => (isNote ? null : { jsonrpc: '2.0', id: msg.id, result });
     const fail = (code, message) => (isNote ? null : { jsonrpc: '2.0', id: msg.id, error: { code, message } });
@@ -114,9 +118,9 @@ export function createHandler({ fetchImpl, cache = new TileCache() } = {}) {
       case 'tools/list': return ok({ tools: TOOLS });
       case 'tools/call': {
         const r = await callTool(msg.params?.name, msg.params?.arguments ?? {});
-        return r ? ok(r) : fail(-32602, `Unknown tool: ${msg.params?.name}`);
+        return r ? ok(r) : fail(-32602, `Unknown tool: ${typeof msg.params?.name === 'string' ? msg.params.name.slice(0, 100) : '(no name)'}`);
       }
-      default: return msg.method.startsWith('notifications/') ? null : fail(-32601, `Method not found: ${msg.method}`);
+      default: return msg.method.startsWith('notifications/') ? null : fail(-32601, `Method not found: ${msg.method.slice(0, 100)}`);
     }
   };
 }

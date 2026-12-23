@@ -303,6 +303,44 @@ test('upstream allowlist blocks everything except the Terrarium bucket, and live
   assert.ok(fb.elevationM > 3000);
 });
 
+// -------------------------------------------------------------- limits ---
+test('PNG decoder never inflates past the size announced in IHDR', () => {
+  const small = T.encodePng({ width: 4, height: 4, channels: 3, data: new Uint8Array(48) });
+  const idat = small.indexOf('IDAT') - 4, len = small.readUInt32BE(idat);
+  const body = deflateSync(Buffer.alloc(8 * 1024 * 1024));
+  const head = Buffer.alloc(4); head.writeUInt32BE(body.length);
+  const typed = Buffer.concat([Buffer.from('IDAT'), body]);
+  const crc = Buffer.alloc(4); crc.writeUInt32BE(T.crc32(typed));
+  const bomb = Buffer.concat([small.subarray(0, idat), head, typed, crc, small.subarray(idat + 12 + len)]);
+  assert.throws(() => T.decodePng(bomb), RangeError);
+  assert.equal(T.decodePng(small).width, 4);
+  assert.throws(() => T.decodePng(small, { maxPixels: 15 }), /dimensions/);
+});
+
+test('a long live path stays within the tile limit by using a coarser zoom', async () => {
+  const log = [];
+  const r = await T.elevationProfile([[0, -170], [10, 170]], { samples: 512, live: true, zoom: 12, fetchImpl: mockFetch(log), cache: new T.TileCache() });
+  assert.equal(r.samples.length, 512);
+  assert.ok(log.length > 0 && log.length <= T.MAX_TILES_PER_PATH, `${log.length} tiles`);
+  assert.equal(new Set(log).size, log.length, 'no tile is fetched twice');
+});
+
+test('SQLite cache drops its oldest points once full', () => {
+  const cache = new T.TileCache({ path: ':memory:', maxDiskPoints: 50 });
+  for (let i = 0; i < 400; i++) cache.putPoint(i / 10, 0, 12, i);
+  assert.equal(cache.stats().sqlitePoints, 50);
+  assert.equal(cache.getPoint(39.9, 0, 12), 399);
+  assert.equal(cache.getPoint(0, 0, 12), null);
+  cache.close();
+});
+
+test('RateLimiter memory is bounded', () => {
+  const rl = new RateLimiter({ max: 1, maxClients: 100 });
+  for (let i = 0; i < 1000; i++) rl.take(`10.0.${i >> 8}.${i & 255}`);
+  assert.equal(rl.hits.size, 100);
+  assert.equal(rl.take('10.0.3.231').ok, false, 'recent clients stay limited');
+});
+
 // -------------------------------------------------------------- server ---
 async function withServer(opts, fn) {
   const server = createServer(opts);
@@ -415,6 +453,48 @@ test('MCP stdio transport (in-process and subprocess)', async () => {
   const [chunk] = await once(child.stdout, 'data');
   assert.equal(JSON.parse(chunk.toString().split('\n')[0]).result.tools.length, 6);
   child.kill();
+});
+
+// ---------------------------------------------------------- input handling ---
+test('missing or malformed numbers are errors, never 0', async () => {
+  const handle = createHandler();
+  const tool = async (name, args) => (await handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })).result;
+  const los = { observer: { lat: 46, lng: 7 }, target: { lat: 46.5, lng: 7.5 } };
+  for (const v of [null, '', ' ', 'abc', true, [], [5], {}, '0x10', NaN]) assert.equal((await tool('get_point_elevation', { lat: v, lng: 2 })).isError, true, `lat ${JSON.stringify(v)}`);
+  for (const bad of [{ observer_height_m: 'abc' }, { observer_height_m: -1 }, { target_height_m: 1e308 }, { samples: 'abc' }, { refraction_k: '' }]) {
+    assert.equal((await tool('check_line_of_sight', { ...los, ...bad })).isError, true, JSON.stringify(bad));
+  }
+  assert.equal((await tool('compute_terrain_slope', { lat: 1, lng: 2, spacing_m: 0 })).isError, true);
+  assert.equal((await tool('get_point_elevation', 'x')).isError, true);
+  assert.equal((await handle({ jsonrpc: '2.0', id: {}, method: 'ping' })).error.code, -32600);
+  assert.equal((await handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: { toString: 1 } } })).error.code, -32602);
+  assert.equal((await T.getElevation('46.5', '7')).lat, 46.5);
+});
+
+test('line of sight never skips the terrain in between', async () => {
+  const r = await T.lineOfSight([46, 7], [46, 11], { samples: 2 });
+  assert.equal(r.profile.length, 16);
+  assert.equal(r.visible, false);
+});
+
+test('poles and antipodal points give valid coordinates', async () => {
+  for (const lat of [90, -90, 89.9999]) assert.ok(Number.isFinite((await T.terrainSlope(lat, 0)).slopeDeg));
+  const r = await T.elevationProfile([[45, 10], [-45, -170]], { samples: 5 });
+  assert.deepEqual(r.samples.map((s) => [s.lat, s.lng]), [[45, 10], [90, 10], [45, -170], [0, -170], [-45, -170]]);
+});
+
+test('live downloads are limited and failures stay generic', async () => {
+  let active = 0, peak = 0;
+  const fetchImpl = async () => {
+    peak = Math.max(peak, ++active);
+    await new Promise((r) => setTimeout(r, 5));
+    active--;
+    throw new Error('connect ECONNREFUSED 192.0.2.1:443');
+  };
+  const cache = new T.TileCache();
+  const rs = await Promise.all(Array.from({ length: 60 }, (_, i) => T.getElevation(10, i, { live: true, fetchImpl, cache })));
+  assert.ok(peak <= 16, `peak ${peak}`);
+  assert.ok(rs.every((r) => r.fallback && /network error$/.test(r.liveError)));
 });
 
 // ------------------------------------------------------------------ CLI ---

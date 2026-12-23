@@ -41,10 +41,10 @@ function paeth(a, b, c) {
  * Decode a non-interlaced PNG (bit depth 8 or 16; colour types 0, 2, 3, 4, 6).
  * Palette images are expanded to RGB(A). 16-bit samples are reduced to 8 bit.
  * @param {Uint8Array} input
- * @param {{ checkCrc?: boolean }} [opts]
+ * @param {{ checkCrc?: boolean, maxPixels?: number }} [opts] `maxPixels` bounds the memory an image may claim
  * @returns {{ width: number, height: number, channels: number, colorType: number, bitDepth: number, data: Uint8Array }}
  */
-export function decodePng(input, { checkCrc = true } = {}) {
+export function decodePng(input, { checkCrc = true, maxPixels = 64e6 } = {}) {
   const buf = Buffer.isBuffer(input) ? input : Buffer.from(input.buffer ?? input, input.byteOffset ?? 0, input.byteLength ?? input.length);
   if (buf.length < 8 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) throw new Error('not a PNG (bad signature)');
   let off = 8;
@@ -77,12 +77,13 @@ export function decodePng(input, { checkCrc = true } = {}) {
   if (interlace !== 0) throw new Error('interlaced PNG not supported');
   if (ihdr.compression !== 0 || ihdr.filter !== 0) throw new Error('unsupported PNG compression/filter method');
   if (!idat.length) throw new Error('PNG missing IDAT');
-  if (width === 0 || height === 0 || width * height > 64e6) throw new Error('PNG dimensions out of range');
+  if (width === 0 || height === 0 || width * height > maxPixels) throw new Error('PNG dimensions out of range');
 
-  const raw = inflateSync(Buffer.concat(idat));
   const ch = CHANNELS[colorType];
   const bpp = ch * (bitDepth / 8); // bytes per pixel (filter unit)
   const stride = width * bpp;
+  // Never inflate past what IHDR announces.
+  const raw = inflateSync(Buffer.concat(idat), { maxOutputLength: height * (stride + 1) + 1 });
   if (raw.length < height * (stride + 1)) throw new Error('PNG image data too short');
 
   // Undo scanline filters 0..4 in place into `px`.
@@ -187,8 +188,8 @@ export function metersToTerrarium(m) {
 }
 
 /** Decode a Terrarium PNG to a Float32Array of metres (row-major, north-up). */
-export function decodeTerrarium(png) {
-  const img = decodePng(png);
+export function decodeTerrarium(png, opts) {
+  const img = decodePng(png, opts);
   if (img.channels < 3) throw new Error('Terrarium tiles must be RGB/RGBA');
   const n = img.width * img.height;
   const elevations = new Float32Array(n);

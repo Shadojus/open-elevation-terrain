@@ -398,6 +398,41 @@ class TestLiveMockFetch(unittest.TestCase):
             terrain.assert_allowed_url("https://s3.amazonaws.com/other-path/1/1/1.png")
 
 
+
+class TestLimits(unittest.TestCase):
+    def test_png_never_inflates_past_header_size(self):
+        small = png.encode_terrarium(4, 4, [0.0] * 16)
+        i = small.index(b"IDAT") - 4
+        (length,) = struct.unpack(">I", small[i:i + 4])
+        typed = b"IDAT" + zlib.compress(bytes(8 * 1024 * 1024))
+        chunk = struct.pack(">I", len(typed) - 4) + typed + struct.pack(">I", zlib.crc32(typed))
+        with self.assertRaises(ValueError):
+            png.decode_png(small[:i] + chunk + small[i + 12 + length:])
+        with self.assertRaises(ValueError):
+            png.decode_png(small, max_pixels=15)
+
+    def test_long_live_path_stays_within_tile_limit(self):
+        tile = png.encode_terrarium(8, 8, [10.0] * 64)
+        urls = []
+
+        def fetch(url: str) -> bytes:
+            urls.append(url)
+            return tile
+
+        terrain.line_of_sight((0, -170), (10, 170), samples=512, live=True, zoom=12,
+                              fetch=fetch, cache=terrain.TileCache())
+        self.assertGreater(len(urls), 0)
+        self.assertLessEqual(len(urls), terrain.terrain.MAX_TILES_PER_PATH)
+
+    def test_redirects_are_refused_and_points_bounded(self):
+        self.assertIsNone(terrain.terrain._NoRedirect().redirect_request(
+            None, None, 302, "Found", {}, "https://example.com/"))
+        cache = terrain.TileCache(max_points=10)
+        for i in range(50):
+            cache.put_point(i, 0, 12, i)
+        self.assertEqual(len(cache.points), 10)
+
+
 class TestCLI(unittest.TestCase):
     def _run_cli(self, *args: str) -> subprocess.CompletedProcess:
         env = dict(os.environ)
@@ -436,6 +471,25 @@ class TestCLI(unittest.TestCase):
         data = json.loads(res.stdout)
         self.assertEqual(data["slope_deg"], 0.94)
         self.assertEqual(data["aspect_cardinal"], "S")
+
+    def test_malformed_numbers_are_errors(self):
+        for bad in (None, "", "abc", True, [], {}, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                terrain.get_elevation(bad, 2)
+        a, b = (46, 7), (46.5, 7.5)
+        for kw in ({"observer_height_m": -1}, {"target_height_m": float("nan")}, {"samples": "abc"}):
+            with self.assertRaises(ValueError):
+                terrain.line_of_sight(a, b, **kw)
+        with self.assertRaises(ValueError):
+            terrain.terrain_slope(1, 2, spacing_m=0)
+
+    def test_los_minimum_samples_poles_and_antipodes(self):
+        r = terrain.line_of_sight((46, 7), (46, 11), samples=2)
+        self.assertEqual(len(r["profile"]), 16)
+        self.assertFalse(r["visible"])
+        self.assertTrue(math.isfinite(terrain.terrain_slope(90, 0)["slope_deg"]))
+        p = terrain.elevation_profile([(45, 10), (-45, -170)], samples=5)
+        self.assertEqual([(s["lat"], s["lng"]) for s in p["samples"]], [(45, 10), (90, 10), (45, -170), (0, -170), (-45, -170)])
 
     def test_cli_los(self):
         res = self._run_cli("los", "27.9881", "86.9250", "28.0", "87.0", "--json")

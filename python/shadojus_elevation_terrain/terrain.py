@@ -29,6 +29,12 @@ EARTH_RADIUS_M = 6371000
 DEFAULT_REFRACTION_K = 0.13
 ALLOWED_HOSTS = ["s3.amazonaws.com"]
 ALLOWED_PATH_PREFIX = "/elevation-tiles-prod/terrarium/"
+# One profile / line of sight reads at most this many live tiles; longer paths use a coarser zoom.
+MAX_TILES_PER_PATH = 48
+# Fewest terrain samples a line of sight is judged on.
+MIN_LOS_SAMPLES = 16
+MAX_TILE_BYTES = 4 * 1024 * 1024
+MAX_TILE_PIXELS = 1024 * 1024
 ATTRIBUTION = (
     "Terrain Tiles: Mapzen / AWS Open Data — SRTM (NASA/USGS), "
     "GMTED2010 (USGS/NGA), ETOPO1 (NOAA NCEI)"
@@ -123,12 +129,25 @@ def grid_elevation(lat: float, lng: float, grid: Optional[Dict[str, Any]] = None
 
 # --------------------------------------------------------------- geodesy ---
 
+def _number(v: Any, name: str, lo: float, hi: float) -> float:
+    """A finite number in lo..hi; booleans and other types are rejected."""
+    try:
+        n = math.nan if isinstance(v, bool) else float(v)
+    except (ValueError, TypeError, OverflowError):
+        n = math.nan
+    if not lo <= n <= hi:
+        raise RangeError(f"{name} must be a number in {lo:g}..{hi:g}")
+    return n
+
+
 def valid_lat_lng(lat: Any, lng: Any) -> Dict[str, float]:
     """Validate latitude [-90, 90] and longitude [-180, 180]."""
     try:
+        if isinstance(lat, bool) or isinstance(lng, bool):
+            raise TypeError("booleans are not coordinates")
         flat = float(lat)
         flng = float(lng)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         raise RangeError("lat must be in -90..90 and lng in -180..180")
 
     if not (math.isfinite(flat) and math.isfinite(flng)):
@@ -175,6 +194,12 @@ def interpolate_great_circle(a: Any, b: Any, f: float) -> Dict[str, float]:
     d = haversine_m(pt_a, pt_b) / EARTH_RADIUS_M
     if d < 1e-12:
         return {"lat": pt_a["lat"], "lng": pt_a["lng"]}
+    if math.pi - d < 1e-9:
+        # Antipodal: every direction is a shortest path, so go north over the pole.
+        up = pt_a["lat"] + 180.0 * f
+        if up <= 90.0:
+            return {"lat": up, "lng": pt_a["lng"]}
+        return {"lat": 180.0 - up, "lng": (pt_a["lng"] + 360.0) % 360.0 - 180.0}
 
     A = math.sin((1.0 - f) * d) / math.sin(d)
     B = math.sin(f * d) / math.sin(d)
@@ -234,10 +259,11 @@ def curvature_drop_m(d: float, k: float = DEFAULT_REFRACTION_K) -> float:
 class TileCache:
     """In-memory LRU tile and point cache."""
 
-    def __init__(self, max_memory_tiles: int = 64):
+    def __init__(self, max_memory_tiles: int = 64, max_points: int = 200_000):
         self.mem: Dict[str, Dict[str, Any]] = {}
         self.points: Dict[Tuple[float, float, int], float] = {}
         self.max_memory_tiles = max_memory_tiles
+        self.max_points = max_points
         self.hits = 0
         self.misses = 0
 
@@ -252,7 +278,7 @@ class TileCache:
         return None
 
     def put_tile(self, z: int, x: int, y: int, png_bytes: bytes) -> Dict[str, Any]:
-        tile = decode_terrarium(png_bytes)
+        tile = decode_terrarium(png_bytes, max_pixels=MAX_TILE_PIXELS)
         key = f"{z}/{x}/{y}"
         if key in self.mem:
             del self.mem[key]
@@ -269,6 +295,8 @@ class TileCache:
     def put_point(self, lat: float, lng: float, zoom: int, m: float) -> None:
         key = (round(lat, 6), round(lng, 6), zoom)
         self.points[key] = float(m)
+        while len(self.points) > self.max_points:
+            del self.points[next(iter(self.points))]
 
 
 _default_cache = TileCache()
@@ -284,6 +312,16 @@ def assert_allowed_url(u: str) -> str:
     ):
         raise ValueError(f"blocked upstream URL: {parsed.scheme}://{parsed.netloc}{parsed.path}")
     return u
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would leave the allowlisted bucket, so it is treated as an HTTP error."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
 
 
 def fetch_tile(
@@ -311,10 +349,10 @@ def fetch_tile(
             url,
             headers={"User-Agent": f"open-elevation-terrain/{VERSION}"},
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            png_data = resp.read()
+        with _opener.open(req, timeout=timeout) as resp:
+            png_data = resp.read(MAX_TILE_BYTES + 1)
 
-    if len(png_data) > 4 * 1024 * 1024:
+    if len(png_data) > MAX_TILE_BYTES:
         raise ValueError(f"Terrain tile {z}/{x}/{y}: response too large")
 
     return cache.put_tile(z, x, y, png_data)
@@ -344,9 +382,20 @@ def sample_tile(tile: Dict[str, Any], px: float, py: float) -> float:
 def _clamp_zoom(z: Any) -> int:
     try:
         val = int(z)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         val = DEFAULT_ZOOM
     return max(0, min(MAX_ZOOM, val))
+
+
+def _bounded_zoom(points: Sequence[Dict[str, float]], zoom: Any) -> int:
+    """Lower ``zoom`` until the path touches at most MAX_TILES_PER_PATH tiles."""
+    z = _clamp_zoom(zoom)
+    while z > 0:
+        tiles = {(t["x"], t["y"]) for t in (tile_for(p["lat"], p["lng"], z) for p in points)}
+        if len(tiles) <= MAX_TILES_PER_PATH:
+            break
+        z -= 1
+    return z
 
 
 def round1(v: float) -> float:
@@ -428,7 +477,7 @@ def sample_polyline(points: Sequence[Any], samples: int = 32) -> Dict[str, Any]:
     if len(pts) < 2:
         raise RangeError("at least two points are required")
 
-    n = max(2, min(1024, int(samples)))
+    n = int(max(2, min(1024, _number(samples, "samples", -math.inf, math.inf))))
     seg = [0.0]
     for i in range(1, len(pts)):
         seg.append(seg[i - 1] + haversine_m(pts[i - 1], pts[i]))
@@ -465,6 +514,8 @@ def elevation_profile(
     poly = sample_polyline(points, samples)
     path = poly["samples"]
     total_m = poly["total_m"]
+    if live:
+        zoom = _bounded_zoom(path, zoom)
 
     els = [
         get_elevation(p["lat"], p["lng"], live=live, zoom=zoom, fetch=fetch, cache=cache)
@@ -561,7 +612,7 @@ def terrain_slope(
     probe = get_elevation(flat, flng, live=live, zoom=z, fetch=fetch, cache=cache)
 
     if spacing_m is not None:
-        s = float(spacing_m)
+        s = _number(spacing_m, "spacing_m", 1.0, 200_000.0)
     else:
         if probe["source"] == "grid":
             grid = load_grid()
@@ -626,10 +677,17 @@ def line_of_sight(
 
     if not (0.0 <= refraction_k < 1.0):
         raise RangeError("refraction_k must be in [0, 1)")
+    observer_height_m = _number(observer_height_m, "observer_height_m", 0.0, 100_000.0)
+    target_height_m = _number(target_height_m, "target_height_m", 0.0, 100_000.0)
+    # Too few samples would skip the terrain in between and report a clear view.
+    if elevations is None:
+        samples = max(MIN_LOS_SAMPLES, _number(samples, "samples", -math.inf, math.inf))
 
     poly = sample_polyline([o, t], samples)
     path = poly["samples"]
     D = poly["total_m"]
+    if live:
+        zoom = _bounded_zoom(path, zoom)
 
     if elevations is not None and len(elevations) == len(path):
         els = [{"elevation_m": float(e), "source": "given"} for e in elevations]
