@@ -107,7 +107,8 @@ Upstream network requests in `live` mode are gated by `assertAllowedUrl`: HTTPS 
 ### Limits
 
 - Tiles are capped at 4 MiB and 1024 × 1024 px, and a PNG is never inflated past the size its header announces.
-- One profile or line of sight reads at most 48 live tiles; longer paths automatically use a coarser zoom.
+- One profile or line of sight reads at most 48 live tiles; longer paths automatically use a coarser zoom. At most 16 tile downloads run at once.
+- A line of sight is always judged on at least 16 terrain samples. Missing or malformed numbers are errors and never count as 0.
 - The SQLite cache keeps the newest 10,000 tiles and 200,000 points (`maxDiskTiles`, `maxDiskPoints`).
 - `serve` listens on `127.0.0.1` and allows 120 requests per minute and client (a live request counts as 5). Put a reverse proxy with TLS in front before exposing it.
 - The MCP server speaks stdio only. It opens no port, runs no commands and reads no files besides the bundled data and the cache file you name.

@@ -101,6 +101,10 @@ export const DEFAULT_REFRACTION_K: number;
 export const ALLOWED_HOSTS: string[];
 export const ALLOWED_PATH_PREFIX: string;
 export const MAX_TILES_PER_PATH: number;
+/** Fewest terrain samples a line of sight is judged on. */
+export const MIN_LOS_SAMPLES: number;
+/** A finite number or decimal string as a number; anything else is NaN. */
+export function toNumber(v: unknown): number;
 export const ATTRIBUTION: string;
 export const LANDMARK_KINDS: string[];
 export const PNG_SIGNATURE: Uint8Array;

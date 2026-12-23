@@ -75,6 +75,10 @@ export const ALLOWED_HOSTS = ['s3.amazonaws.com'];
 export const ALLOWED_PATH_PREFIX = '/elevation-tiles-prod/terrarium/';
 /** One profile / line of sight reads at most this many live tiles; longer paths use a coarser zoom. */
 export const MAX_TILES_PER_PATH = 48;
+/** Fewest terrain samples a line of sight is judged on. */
+export const MIN_LOS_SAMPLES = 16;
+/** Live tile downloads that may run or wait at the same time, across all callers. */
+const MAX_UPSTREAM = 16, MAX_UPSTREAM_QUEUE = 512;
 const MAX_TILE_BYTES = 4 * 1024 * 1024;
 const TILE_LIMITS = { maxPixels: 1024 * 1024 };
 
@@ -106,19 +110,34 @@ export function gridElevation(lat, lng, grid = loadGrid()) {
 }
 
 // --------------------------------------------------------------- geodesy ---
+/** A finite number, or a string that spells one in decimal; anything else is NaN (null, '' and [] are not 0). */
+export function toNumber(v) {
+  if (typeof v === 'number') return v;
+  return typeof v === 'string' && /^\s*[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d{1,3})?\s*$/i.test(v) ? Number(v) : NaN;
+}
+
+function numberIn(v, name, lo, hi) {
+  const n = toNumber(v);
+  if (!(n >= lo && n <= hi)) throw new RangeError(`${name} must be a number in ${lo}..${hi}`);
+  return n;
+}
+
 /** Accepts [lat, lng], {lat, lng}, {lat, lon} or {latitude, longitude}. */
 export function toPoint(p) {
   const lat = Array.isArray(p) ? p[0] : p?.lat ?? p?.latitude;
   const lng = Array.isArray(p) ? p[1] : p?.lng ?? p?.lon ?? p?.longitude;
-  return validLatLng(Number(lat), Number(lng));
+  return validLatLng(lat, lng);
 }
 
 export function validLatLng(lat, lng) {
+  lat = toNumber(lat); lng = toNumber(lng);
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
     throw new RangeError('lat must be in -90..90 and lng in -180..180');
   }
   return { lat, lng };
 }
+
+const wrapLng = (lng) => ((((lng + 180) % 360) + 360) % 360) - 180;
 
 export function haversineM(a, b) {
   const dLat = (b.lat - a.lat) * RAD, dLng = (b.lng - a.lng) * RAD;
@@ -126,10 +145,14 @@ export function haversineM(a, b) {
   return 2 * EARTH_RADIUS_M * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
-/** Point at fraction f (0..1) along the great circle a→b. */
+/** Point at fraction f (0..1) along the great circle a→b (over a pole when a and b are antipodal). */
 export function interpolateGreatCircle(a, b, f) {
   const d = haversineM(a, b) / EARTH_RADIUS_M;
   if (d < 1e-12) return { lat: a.lat, lng: a.lng };
+  if (Math.PI - d < 1e-9) {
+    const up = a.lat + 180 * f; // every direction is a shortest path; go north
+    return up <= 90 ? { lat: up, lng: a.lng } : { lat: 180 - up, lng: wrapLng(a.lng + 180) };
+  }
   const A = Math.sin((1 - f) * d) / Math.sin(d), B = Math.sin(f * d) / Math.sin(d);
   const [la1, lo1, la2, lo2] = [a.lat * RAD, a.lng * RAD, b.lat * RAD, b.lng * RAD];
   const x = A * Math.cos(la1) * Math.cos(lo1) + B * Math.cos(la2) * Math.cos(lo2);
@@ -201,7 +224,13 @@ export class TileCache {
     const m = this.mem.get(key);
     if (m) { this.hits++; return this._remember(key, m); }
     const row = this._getTile?.get(z, x, y);
-    if (row) { this.hits++; return this._remember(key, decodeTerrarium(Buffer.from(row.png), TILE_LIMITS)); }
+    if (row) {
+      try {
+        const tile = decodeTerrarium(Buffer.from(row.png), TILE_LIMITS);
+        this.hits++;
+        return this._remember(key, tile);
+      } catch { /* damaged entry: fetch it again */ }
+    }
     this.misses++;
     return null;
   }
@@ -223,6 +252,24 @@ export class TileCache {
 const defaultCache = new TileCache();
 const inflight = new Map();
 
+const upstream = { active: 0, waiting: [] };
+/** Run `job` once fewer than MAX_UPSTREAM downloads are active. */
+async function withUpstreamSlot(job) {
+  if (upstream.active >= MAX_UPSTREAM) {
+    if (upstream.waiting.length >= MAX_UPSTREAM_QUEUE) throw new Error('too many live lookups');
+    await new Promise((resolve) => upstream.waiting.push(resolve)); // the slot is handed over
+  } else upstream.active++;
+  try { return await job(); } finally {
+    const next = upstream.waiting.shift();
+    if (next) next(); else upstream.active--;
+  }
+}
+
+/** Short reason for a failed download, without addresses or other details of this machine's network. */
+const upstreamReason = (e) => (e?.status ? `HTTP ${e.status}`
+  : /^(timeout|response too large)$/.test(e?.message) ? e.message
+    : e?.name === 'TimeoutError' ? 'timeout' : 'network error');
+
 /** Only the AWS Terrain Tiles Terrarium bucket may be contacted. */
 export function assertAllowedUrl(u) {
   const url = new URL(u);
@@ -238,7 +285,7 @@ export async function fetchTile(z, x, y, { fetchImpl = globalThis.fetch, cache =
   if (hit) return hit;
   const key = `${z}/${x}/${y}`;
   if (inflight.has(key)) return inflight.get(key);
-  const p = (async () => {
+  const p = withUpstreamSlot(async () => {
     const url = assertAllowedUrl(tileUrl(z, x, y, TERRARIUM_URL));
     if (!fetchImpl || fetchImpl === globalThis.fetch) {
       let png;
@@ -247,7 +294,7 @@ export async function fetchTile(z, x, y, { fetchImpl = globalThis.fetch, cache =
           png = await httpsGetBuffer(url, timeoutMs);
           break;
         } catch (e) {
-          if ((e.status && e.status < 500) || attempt >= retries) throw new Error(`Terrain tile ${key}: ${e.message}`);
+          if ((e.status && e.status < 500) || attempt >= retries) throw new Error(`Terrain tile ${key}: ${upstreamReason(e)}`);
         }
       }
       return cache.putTile(z, x, y, png);
@@ -259,7 +306,7 @@ export async function fetchTile(z, x, y, { fetchImpl = globalThis.fetch, cache =
         if (res.status >= 500 && attempt < retries) continue;
         break;
       } catch (e) {
-        if (attempt >= retries) throw new Error(`Terrain tile ${key}: ${e.message}`);
+        if (attempt >= retries) throw new Error(`Terrain tile ${key}: ${upstreamReason(e)}`);
       }
     }
     if (!res.ok) throw new Error(`Terrain tile ${key}: HTTP ${res.status}`);
@@ -267,7 +314,7 @@ export async function fetchTile(z, x, y, { fetchImpl = globalThis.fetch, cache =
     const png = Buffer.from(await res.arrayBuffer());
     if (png.length > MAX_TILE_BYTES) throw new Error(`Terrain tile ${key}: response too large`);
     return cache.putTile(z, x, y, png);
-  })();
+  });
   inflight.set(key, p);
   try { return await p; } finally { inflight.delete(key); }
 }
@@ -311,7 +358,7 @@ function pickProfileZoom(points) {
  * @param {{ live?: boolean, zoom?: number, fetchImpl?: typeof fetch, cache?: TileCache }} [opts]
  */
 export async function getElevation(lat, lng, { live = false, zoom = DEFAULT_ZOOM, fetchImpl, cache = defaultCache } = {}) {
-  ({ lat, lng } = validLatLng(Number(lat), Number(lng)));
+  ({ lat, lng } = validLatLng(lat, lng));
   const z = clampZoom(zoom);
   const t = tileFor(lat, lng, z);
   const cachedTile = cache.getTile(z, t.x, t.y);
@@ -361,7 +408,7 @@ async function prefetchTiles(points, { live = false, zoom = DEFAULT_ZOOM, fetchI
   const z = clampZoom(zoom);
   const unique = new Map();
   for (const p of points) {
-    const pt = validLatLng(Number(p.lat), Number(p.lng));
+    const pt = validLatLng(p.lat, p.lng);
     const t = tileFor(pt.lat, pt.lng, z);
     const key = `${z}/${t.x}/${t.y}`;
     if (!unique.has(key) && !cache.getTile(z, t.x, t.y)) {
@@ -398,7 +445,9 @@ async function elevations(points, opts = {}) {
 export function samplePolyline(points, samples) {
   const pts = points.map(toPoint);
   if (pts.length < 2) throw new RangeError('at least two points are required');
-  const n = Math.max(2, Math.min(1024, Math.trunc(samples)));
+  const want = toNumber(samples);
+  if (Number.isNaN(want)) throw new RangeError('samples must be a number');
+  const n = Math.max(2, Math.min(1024, Math.trunc(want)));
   const seg = [0];
   for (let i = 1; i < pts.length; i++) seg.push(seg[i - 1] + haversineM(pts[i - 1], pts[i]));
   const total = seg.at(-1);
@@ -468,7 +517,8 @@ export function hornSlope(z, spacingM) {
 }
 
 export async function terrainSlope(lat, lng, { live = false, zoom = DEFAULT_ZOOM, spacingM, fetchImpl, cache } = {}) {
-  ({ lat, lng } = validLatLng(Number(lat), Number(lng)));
+  ({ lat, lng } = validLatLng(lat, lng));
+  if (spacingM !== undefined && spacingM !== null) spacingM = numberIn(spacingM, 'spacingM', 1, 200_000);
   const z = clampZoom(zoom);
   const probe = await getElevation(lat, lng, { live, zoom: z, fetchImpl, cache });
   const isGrid = probe.source === 'grid' || probe.source === 'offline-grid';
@@ -476,7 +526,7 @@ export async function terrainSlope(lat, lng, { live = false, zoom = DEFAULT_ZOOM
   const dLat = (s / EARTH_RADIUS_M) / RAD;
   const dLng = dLat / Math.max(1e-6, Math.cos(lat * RAD));
   const pts = [];
-  for (const dy of [1, 0, -1]) for (const dx of [-1, 0, 1]) pts.push({ lat: Math.max(-90, Math.min(90, lat + dy * dLat)), lng: ((lng + dx * dLng + 540) % 360) - 180 });
+  for (const dy of [1, 0, -1]) for (const dx of [-1, 0, 1]) pts.push({ lat: Math.max(-90, Math.min(90, lat + dy * dLat)), lng: wrapLng(lng + dx * dLng) });
   const els = await elevations(pts, { live: live && !probe.fallback, zoom: z, fetchImpl, cache });
   const r = hornSlope(els.map((e) => e.elevationM), s);
   const fb = probe.fallback ? probe : els.find((e) => e.fallback);
@@ -504,7 +554,12 @@ export async function lineOfSight(observer, target, {
   live = false, zoom, fetchImpl, cache, observerElevationM, targetElevationM, elevations: given, seaSurface = true,
 } = {}) {
   const o = toPoint(observer), t = toPoint(target);
+  refractionK = toNumber(refractionK);
   if (!(refractionK >= 0 && refractionK < 1)) throw new RangeError('refractionK must be in [0, 1)');
+  observerHeightM = numberIn(observerHeightM, 'observerHeightM', 0, 100_000);
+  targetHeightM = numberIn(targetHeightM, 'targetHeightM', 0, 100_000);
+  // Too few samples would skip the terrain in between and report a clear view.
+  if (!Array.isArray(given)) samples = Math.max(MIN_LOS_SAMPLES, toNumber(samples));
   const { samples: path, totalM: D } = samplePolyline([o, t], samples);
   const z = zoom ?? (live ? pickProfileZoom(path) : DEFAULT_ZOOM);
   const els = Array.isArray(given) && given.length === path.length
@@ -552,17 +607,17 @@ export function listLandmarks({ q = '', kind, country, limit = 200 } = {}) {
   return loadSeed().landmarks
     .filter((l) => (!kind || l.kind === kind) && (!country || l.country === String(country).toUpperCase())
       && (!needle || l.id.includes(needle) || l.name.toLowerCase().includes(needle)))
-    .slice(0, Math.max(1, Math.min(500, limit)));
+    .slice(0, Math.max(1, Math.min(500, toNumber(limit) || 200)));
 }
 
 export function getLandmark(id) { return loadSeed().landmarks.find((l) => l.id === id) ?? null; }
 
 export function nearestLandmarks(lat, lng, { limit = 5 } = {}) {
-  const p = validLatLng(Number(lat), Number(lng));
+  const p = validLatLng(lat, lng);
   return loadSeed().landmarks
     .map((l) => ({ ...l, distanceKm: Math.round(haversineM(p, l)) / 1000 }))
     .sort((a, b) => a.distanceKm - b.distanceKm)
-    .slice(0, Math.max(1, Math.min(100, limit)));
+    .slice(0, Math.max(1, Math.min(100, toNumber(limit) || 5)));
 }
 
 export const LANDMARK_KINDS = ['peak', 'volcano', 'pass', 'canyon', 'city', 'lake', 'depression', 'ocean', 'landmark'];

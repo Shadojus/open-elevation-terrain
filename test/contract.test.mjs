@@ -455,6 +455,48 @@ test('MCP stdio transport (in-process and subprocess)', async () => {
   child.kill();
 });
 
+// ---------------------------------------------------------- input handling ---
+test('missing or malformed numbers are errors, never 0', async () => {
+  const handle = createHandler();
+  const tool = async (name, args) => (await handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })).result;
+  const los = { observer: { lat: 46, lng: 7 }, target: { lat: 46.5, lng: 7.5 } };
+  for (const v of [null, '', ' ', 'abc', true, [], [5], {}, '0x10', NaN]) assert.equal((await tool('get_point_elevation', { lat: v, lng: 2 })).isError, true, `lat ${JSON.stringify(v)}`);
+  for (const bad of [{ observer_height_m: 'abc' }, { observer_height_m: -1 }, { target_height_m: 1e308 }, { samples: 'abc' }, { refraction_k: '' }]) {
+    assert.equal((await tool('check_line_of_sight', { ...los, ...bad })).isError, true, JSON.stringify(bad));
+  }
+  assert.equal((await tool('compute_terrain_slope', { lat: 1, lng: 2, spacing_m: 0 })).isError, true);
+  assert.equal((await tool('get_point_elevation', 'x')).isError, true);
+  assert.equal((await handle({ jsonrpc: '2.0', id: {}, method: 'ping' })).error.code, -32600);
+  assert.equal((await handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: { toString: 1 } } })).error.code, -32602);
+  assert.equal((await T.getElevation('46.5', '7')).lat, 46.5);
+});
+
+test('line of sight never skips the terrain in between', async () => {
+  const r = await T.lineOfSight([46, 7], [46, 11], { samples: 2 });
+  assert.equal(r.profile.length, 16);
+  assert.equal(r.visible, false);
+});
+
+test('poles and antipodal points give valid coordinates', async () => {
+  for (const lat of [90, -90, 89.9999]) assert.ok(Number.isFinite((await T.terrainSlope(lat, 0)).slopeDeg));
+  const r = await T.elevationProfile([[45, 10], [-45, -170]], { samples: 5 });
+  assert.deepEqual(r.samples.map((s) => [s.lat, s.lng]), [[45, 10], [90, 10], [45, -170], [0, -170], [-45, -170]]);
+});
+
+test('live downloads are limited and failures stay generic', async () => {
+  let active = 0, peak = 0;
+  const fetchImpl = async () => {
+    peak = Math.max(peak, ++active);
+    await new Promise((r) => setTimeout(r, 5));
+    active--;
+    throw new Error('connect ECONNREFUSED 192.0.2.1:443');
+  };
+  const cache = new T.TileCache();
+  const rs = await Promise.all(Array.from({ length: 60 }, (_, i) => T.getElevation(10, i, { live: true, fetchImpl, cache })));
+  assert.ok(peak <= 16, `peak ${peak}`);
+  assert.ok(rs.every((r) => r.fallback && /network error$/.test(r.liveError)));
+});
+
 // ------------------------------------------------------------------ CLI ---
 test('CLI commands (both <lat>,<lng> and <lat> <lng>)', async () => {
   const lines = []; const out = (s) => lines.push(s);

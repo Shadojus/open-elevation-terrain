@@ -472,6 +472,25 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(data["slope_deg"], 0.94)
         self.assertEqual(data["aspect_cardinal"], "S")
 
+    def test_malformed_numbers_are_errors(self):
+        for bad in (None, "", "abc", True, [], {}, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                terrain.get_elevation(bad, 2)
+        a, b = (46, 7), (46.5, 7.5)
+        for kw in ({"observer_height_m": -1}, {"target_height_m": float("nan")}, {"samples": "abc"}):
+            with self.assertRaises(ValueError):
+                terrain.line_of_sight(a, b, **kw)
+        with self.assertRaises(ValueError):
+            terrain.terrain_slope(1, 2, spacing_m=0)
+
+    def test_los_minimum_samples_poles_and_antipodes(self):
+        r = terrain.line_of_sight((46, 7), (46, 11), samples=2)
+        self.assertEqual(len(r["profile"]), 16)
+        self.assertFalse(r["visible"])
+        self.assertTrue(math.isfinite(terrain.terrain_slope(90, 0)["slope_deg"]))
+        p = terrain.elevation_profile([(45, 10), (-45, -170)], samples=5)
+        self.assertEqual([(s["lat"], s["lng"]) for s in p["samples"]], [(45, 10), (90, 10), (45, -170), (0, -170), (-45, -170)])
+
     def test_cli_los(self):
         res = self._run_cli("los", "27.9881", "86.9250", "28.0", "87.0", "--json")
         self.assertEqual(res.returncode, 0, res.stderr)
