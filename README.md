@@ -11,31 +11,34 @@ Zero-dependency global **elevation**, **elevation profiles**, **terrain slope & 
 ## Quick start
 
 ```bash
+git clone https://github.com/Shadojus/open-elevation-terrain.git
+cd open-elevation-terrain
+
 # CLI (Node >= 22.5; offline 1° grid by default, --live for AWS Terrain Tiles)
-npx github:Shadojus/open-elevation-terrain elevation 27.9881 86.925 --live
-npx github:Shadojus/open-elevation-terrain profile 45.8326,6.8652 45.9764,7.6586 --samples 64 --live
-npx github:Shadojus/open-elevation-terrain slope 45.9764 7.6586 --live
-npx github:Shadojus/open-elevation-terrain los 19.8207,-155.4681 19.4753,-155.6083 --live
-npx github:Shadojus/open-elevation-terrain landmarks --near 47.27,11.40 --limit 5
+node src/cli.mjs elevation 27.9881 86.925 --live
+node src/cli.mjs profile 45.8326,6.8652 45.9764,7.6586 --samples 64 --live
+node src/cli.mjs slope 45.9764 7.6586 --live
+node src/cli.mjs los 19.8207,-155.4681 19.4753,-155.6083 --live
+node src/cli.mjs landmarks --near 47.27,11.40 --limit 5
 
 # Persist fetched tiles/points to SQLite so later runs stay fast and offline
-npx github:Shadojus/open-elevation-terrain elevation 47.4211 10.9853 --live --cache terrain.sqlite
+node src/cli.mjs elevation 47.4211 10.9853 --live --cache terrain.sqlite
 
 # REST API on 127.0.0.1:8787
-npx github:Shadojus/open-elevation-terrain serve
+node src/cli.mjs serve
 curl "http://localhost:8787/v1/los?from_lat=45.8326&from_lng=6.8652&to_lat=45.9764&to_lng=7.6586"
 
 # MCP (stdio, JSON-RPC 2.0, protocolVersion 2024-11-05)
-npx github:Shadojus/open-elevation-terrain --mcp
+node src/cli.mjs --mcp
 ```
 
 MCP client config:
 
 ```json
-{ "mcpServers": { "elevation-terrain": { "command": "npx", "args": ["-y", "github:Shadojus/open-elevation-terrain", "--mcp"] } } }
+{ "mcpServers": { "elevation-terrain": { "command": "node", "args": ["/absolute/path/to/open-elevation-terrain/src/cli.mjs", "--mcp"] } } }
 ```
 
-Library (Node ESM), installed with `npm install github:Shadojus/open-elevation-terrain`:
+Library (Node ESM), after `npm install /path/to/open-elevation-terrain`:
 
 ```js
 import {
