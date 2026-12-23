@@ -47,9 +47,9 @@
     </label>
     <div class="ph"><span>MODEL</span></div>
     <label class="row chk"><input id="curv" type="checkbox" checked> Earth curvature</label>
-    <label class="row">refraction k <output id="kout" class="mono">0.13</output>
+    <label for="k" class="row">refraction k <output id="kout" class="mono">0.13</output>
       <input id="k" type="range" min="0" max="0.25" step="0.01" value="0.13"></label>
-    <label class="row">samples <output id="nout" class="mono">200</output>
+    <label for="n" class="row">samples <output id="nout" class="mono">200</output>
       <input id="n" type="range" min="32" max="512" step="8" value="200"></label>
     <div class="ph"><span>READOUT</span><span id="status" class="mono verdict">—</span></div>
     <dl id="readout" class="readout"></dl>

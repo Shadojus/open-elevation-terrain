@@ -12,6 +12,10 @@ const haversineM = (a, b) => {
 function interpolateGreatCircle(a, b, f) {
   const d = haversineM(a, b) / R;
   if (d < 1e-12) return { lat: a.lat, lng: a.lng };
+  if (Math.PI - d < 1e-9) { // antipodal: every direction is a shortest path, so go north over the pole
+    const up = a.lat + 180 * f;
+    return up <= 90 ? { lat: up, lng: a.lng } : { lat: 180 - up, lng: a.lng > 0 ? a.lng - 180 : a.lng + 180 };
+  }
   const A = Math.sin((1 - f) * d) / Math.sin(d), B = Math.sin(f * d) / Math.sin(d);
   const [la1, lo1, la2, lo2] = [a.lat * RAD, a.lng * RAD, b.lat * RAD, b.lng * RAD];
   const x = A * Math.cos(la1) * Math.cos(lo1) + B * Math.cos(la2) * Math.cos(lo2);
@@ -397,7 +401,7 @@ function analyse() {
   const rows = [['distance', f(D / 1000, 'km', 2)], ['elev A / B', `${Math.round(g[0])} / ${Math.round(g[N - 1])} m`],
     ['gain / loss', `+${Math.round(gain)} / −${Math.round(loss)} m`], ['min / max', `${Math.round(Math.min(...gr))} / ${Math.round(Math.max(...gr))} m`],
     ['max grade', f(grade, '%', 1)], ['max obstruction', f(Math.max(0, maxObs), 'm', 1)], ['first block', first === null ? '—' : f(P[first].distanceM / 1000, 'km', 2)],
-    ['horizon (A eye)', f(horizonM(eyeA, k) / 1000, 'km', 1)], ['curvature drop', f(curv ? D * D / (8 * Re) : 0, 'm', 1)]];
+    ['horizon (A eye)', f(horizonM(eyeA, k) / 1000, 'km', 1)], ['curvature drop', f(curv ? D * D / (2 * Re) : 0, 'm', 1)]];
   $('readout').innerHTML = rows.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join('');
   $('sr').textContent = `${vis ? 'Visible' : 'Blocked'}, distance ${(D / 1000).toFixed(1)} kilometres, max obstruction ${Math.max(0, maxObs).toFixed(0)} metres.`;
   $('cursor').textContent = 'hover / ←→ to probe'; $('cursor').style.color = '';
