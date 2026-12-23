@@ -29,6 +29,10 @@ EARTH_RADIUS_M = 6371000
 DEFAULT_REFRACTION_K = 0.13
 ALLOWED_HOSTS = ["s3.amazonaws.com"]
 ALLOWED_PATH_PREFIX = "/elevation-tiles-prod/terrarium/"
+# One profile / line of sight reads at most this many live tiles; longer paths use a coarser zoom.
+MAX_TILES_PER_PATH = 48
+MAX_TILE_BYTES = 4 * 1024 * 1024
+MAX_TILE_PIXELS = 1024 * 1024
 ATTRIBUTION = (
     "Terrain Tiles: Mapzen / AWS Open Data — SRTM (NASA/USGS), "
     "GMTED2010 (USGS/NGA), ETOPO1 (NOAA NCEI)"
@@ -234,10 +238,11 @@ def curvature_drop_m(d: float, k: float = DEFAULT_REFRACTION_K) -> float:
 class TileCache:
     """In-memory LRU tile and point cache."""
 
-    def __init__(self, max_memory_tiles: int = 64):
+    def __init__(self, max_memory_tiles: int = 64, max_points: int = 200_000):
         self.mem: Dict[str, Dict[str, Any]] = {}
         self.points: Dict[Tuple[float, float, int], float] = {}
         self.max_memory_tiles = max_memory_tiles
+        self.max_points = max_points
         self.hits = 0
         self.misses = 0
 
@@ -252,7 +257,7 @@ class TileCache:
         return None
 
     def put_tile(self, z: int, x: int, y: int, png_bytes: bytes) -> Dict[str, Any]:
-        tile = decode_terrarium(png_bytes)
+        tile = decode_terrarium(png_bytes, max_pixels=MAX_TILE_PIXELS)
         key = f"{z}/{x}/{y}"
         if key in self.mem:
             del self.mem[key]
@@ -269,6 +274,8 @@ class TileCache:
     def put_point(self, lat: float, lng: float, zoom: int, m: float) -> None:
         key = (round(lat, 6), round(lng, 6), zoom)
         self.points[key] = float(m)
+        while len(self.points) > self.max_points:
+            del self.points[next(iter(self.points))]
 
 
 _default_cache = TileCache()
@@ -284,6 +291,16 @@ def assert_allowed_url(u: str) -> str:
     ):
         raise ValueError(f"blocked upstream URL: {parsed.scheme}://{parsed.netloc}{parsed.path}")
     return u
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would leave the allowlisted bucket, so it is treated as an HTTP error."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
 
 
 def fetch_tile(
@@ -311,10 +328,10 @@ def fetch_tile(
             url,
             headers={"User-Agent": f"open-elevation-terrain/{VERSION}"},
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            png_data = resp.read()
+        with _opener.open(req, timeout=timeout) as resp:
+            png_data = resp.read(MAX_TILE_BYTES + 1)
 
-    if len(png_data) > 4 * 1024 * 1024:
+    if len(png_data) > MAX_TILE_BYTES:
         raise ValueError(f"Terrain tile {z}/{x}/{y}: response too large")
 
     return cache.put_tile(z, x, y, png_data)
@@ -347,6 +364,17 @@ def _clamp_zoom(z: Any) -> int:
     except (ValueError, TypeError):
         val = DEFAULT_ZOOM
     return max(0, min(MAX_ZOOM, val))
+
+
+def _bounded_zoom(points: Sequence[Dict[str, float]], zoom: Any) -> int:
+    """Lower ``zoom`` until the path touches at most MAX_TILES_PER_PATH tiles."""
+    z = _clamp_zoom(zoom)
+    while z > 0:
+        tiles = {(t["x"], t["y"]) for t in (tile_for(p["lat"], p["lng"], z) for p in points)}
+        if len(tiles) <= MAX_TILES_PER_PATH:
+            break
+        z -= 1
+    return z
 
 
 def round1(v: float) -> float:
@@ -465,6 +493,8 @@ def elevation_profile(
     poly = sample_polyline(points, samples)
     path = poly["samples"]
     total_m = poly["total_m"]
+    if live:
+        zoom = _bounded_zoom(path, zoom)
 
     els = [
         get_elevation(p["lat"], p["lng"], live=live, zoom=zoom, fetch=fetch, cache=cache)
@@ -630,6 +660,8 @@ def line_of_sight(
     poly = sample_polyline([o, t], samples)
     path = poly["samples"]
     D = poly["total_m"]
+    if live:
+        zoom = _bounded_zoom(path, zoom)
 
     if elevations is not None and len(elevations) == len(path):
         els = [{"elevation_m": float(e), "source": "given"} for e in elevations]

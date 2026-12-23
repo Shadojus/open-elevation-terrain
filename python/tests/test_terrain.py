@@ -398,6 +398,41 @@ class TestLiveMockFetch(unittest.TestCase):
             terrain.assert_allowed_url("https://s3.amazonaws.com/other-path/1/1/1.png")
 
 
+
+class TestLimits(unittest.TestCase):
+    def test_png_never_inflates_past_header_size(self):
+        small = png.encode_terrarium(4, 4, [0.0] * 16)
+        i = small.index(b"IDAT") - 4
+        (length,) = struct.unpack(">I", small[i:i + 4])
+        typed = b"IDAT" + zlib.compress(bytes(8 * 1024 * 1024))
+        chunk = struct.pack(">I", len(typed) - 4) + typed + struct.pack(">I", zlib.crc32(typed))
+        with self.assertRaises(ValueError):
+            png.decode_png(small[:i] + chunk + small[i + 12 + length:])
+        with self.assertRaises(ValueError):
+            png.decode_png(small, max_pixels=15)
+
+    def test_long_live_path_stays_within_tile_limit(self):
+        tile = png.encode_terrarium(8, 8, [10.0] * 64)
+        urls = []
+
+        def fetch(url: str) -> bytes:
+            urls.append(url)
+            return tile
+
+        terrain.line_of_sight((0, -170), (10, 170), samples=512, live=True, zoom=12,
+                              fetch=fetch, cache=terrain.TileCache())
+        self.assertGreater(len(urls), 0)
+        self.assertLessEqual(len(urls), terrain.terrain.MAX_TILES_PER_PATH)
+
+    def test_redirects_are_refused_and_points_bounded(self):
+        self.assertIsNone(terrain.terrain._NoRedirect().redirect_request(
+            None, None, 302, "Found", {}, "https://example.com/"))
+        cache = terrain.TileCache(max_points=10)
+        for i in range(50):
+            cache.put_point(i, 0, 12, i)
+        self.assertEqual(len(cache.points), 10)
+
+
 class TestCLI(unittest.TestCase):
     def _run_cli(self, *args: str) -> subprocess.CompletedProcess:
         env = dict(os.environ)

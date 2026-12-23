@@ -41,6 +41,7 @@ def decode_png(
     input_bytes: Union[bytes, bytearray, memoryview],
     *,
     check_crc: bool = True,
+    max_pixels: int = 64_000_000,
 ) -> Dict[str, Any]:
     """Decode a non-interlaced PNG (bit depth 8 or 16; colour types 0, 2, 3, 4, 6).
 
@@ -115,14 +116,21 @@ def decode_png(
         raise ValueError("unsupported PNG compression/filter method")
     if not idat_chunks:
         raise ValueError("PNG missing IDAT")
-    if width == 0 or height == 0 or width * height > 64_000_000:
+    if width == 0 or height == 0 or width * height > max_pixels:
         raise ValueError("PNG dimensions out of range")
 
-    raw = zlib.decompress(b"".join(idat_chunks))
     ch = CHANNELS[color_type]
     bpp = ch * (bit_depth // 8)  # bytes per pixel
     stride = width * bpp
 
+    # Never inflate past what IHDR announces.
+    expected = height * (stride + 1)
+    inflater = zlib.decompressobj()
+    raw = inflater.decompress(b"".join(idat_chunks), expected + 1)
+    if len(raw) > expected:
+        raise ValueError("PNG image data too long")
+    if len(raw) == expected and not inflater.eof:
+        raise ValueError("PNG image data truncated or corrupt")
     if len(raw) < height * (stride + 1):
         raise ValueError("PNG image data too short")
 
@@ -325,9 +333,13 @@ def meters_to_terrarium(m: float) -> Tuple[int, int, int]:
     return (r, g, b)
 
 
-def decode_terrarium(png_bytes: Union[bytes, bytearray, memoryview]) -> Dict[str, Any]:
+def decode_terrarium(
+    png_bytes: Union[bytes, bytearray, memoryview],
+    *,
+    max_pixels: int = 64_000_000,
+) -> Dict[str, Any]:
     """Decode a Terrarium PNG into a list of elevations in metres (row-major)."""
-    img = decode_png(png_bytes)
+    img = decode_png(png_bytes, max_pixels=max_pixels)
     channels = img["channels"]
     if channels < 3:
         raise ValueError("Terrarium tiles must be RGB/RGBA")

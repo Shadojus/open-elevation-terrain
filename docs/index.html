@@ -2,22 +2,24 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' https://s3.amazonaws.com; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Terrain Cross-Section &amp; Line-of-Sight Visualizer</title>
 <meta name="description" content="Dark-instrument terrain cross-section and line-of-sight visualizer with Earth curvature and atmospheric refraction, using live AWS Terrain Tiles.">
 <meta name="theme-color" content="#07090E">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <a class="skip" href="#profile">Skip to profile</a>
 <header>
   <h1><span class="dot"></span>TERRAIN<span class="dim">/</span>LOS <small>cross-section &amp; line-of-sight instrument</small></h1>
-  <span id="badge" class="badge off" role="status" aria-live="polite">OFFLINE 1° DEM</span>
+  <span id="badge" class="badge busy" role="status" aria-live="polite">LOADING TERRAIN</span>
 </header>
 
 <main>
   <section class="panel" aria-label="World map">
-    <div class="ph"><span>MAP · click A then B · wheel zoom · drag pan</span><span id="mapinfo" class="mono">—</span></div>
+    <div class="ph"><span>MAP · tap A, then B · drag to pan · wheel or pinch to zoom</span><span id="mapinfo" class="mono">—</span></div>
     <div class="mapwrap">
       <canvas id="map" tabindex="0" aria-label="World elevation map. Click to place points A and B. Arrow keys pan, plus and minus zoom."></canvas>
       <div id="tip" class="tip" hidden></div>
@@ -39,6 +41,7 @@
         <label>height m <input id="bh" type="number" step="any" min="0" value="2"></label>
       </fieldset>
     </div>
+    <div class="row"><button id="swap" class="wide-btn" type="button">⇄ swap A and B</button></div>
     <label class="row">preset
       <select id="preset"><option value="">— choose —</option></select>
     </label>
@@ -60,7 +63,7 @@
 </main>
 
 <footer>
-  <p>Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Mapzen / AWS Terrain Tiles</a> — SRTM (NASA/USGS), GMTED2010 (USGS/NGA), ETOPO1 (NOAA NCEI). Offline fallback: bundled 1° grid. Sightline: straight ray, R = 6371 km, effective radius R/(1−k).
+  <p>Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Mapzen / AWS Terrain Tiles</a> — SRTM (NASA/USGS), GMTED2010 (USGS/NGA), ETOPO1 (NOAA NCEI). Offline fallback: bundled 1° grid (rough, peaks appear far too low). Sightline: straight ray, R = 6371 km, effective radius R/(1−k).
   · <a href="https://open-elevation-terrain.shadojus.com" target="_blank" rel="noopener noreferrer">open-elevation-terrain.shadojus.com</a> · <a href="https://shadojus.com/open" target="_blank" rel="noopener noreferrer">shadojus.com/open</a> · <a href="https://github.com/shadojus/open-elevation-terrain">source on GitHub</a></p>
 </footer>
 <script type="module" src="app.js"></script>

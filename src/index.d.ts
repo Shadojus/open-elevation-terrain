@@ -100,6 +100,7 @@ export const DEFAULT_ZOOM: number;
 export const DEFAULT_REFRACTION_K: number;
 export const ALLOWED_HOSTS: string[];
 export const ALLOWED_PATH_PREFIX: string;
+export const MAX_TILES_PER_PATH: number;
 export const ATTRIBUTION: string;
 export const LANDMARK_KINDS: string[];
 export const PNG_SIGNATURE: Uint8Array;
@@ -133,7 +134,7 @@ export function getLandmark(id: string): Landmark | null;
 export function nearestLandmarks(lat: number, lng: number, options?: { limit?: number }): Landmark[];
 
 export class TileCache {
-  constructor(options?: { path?: string | null; maxMemoryTiles?: number });
+  constructor(options?: { path?: string | null; maxMemoryTiles?: number; maxDiskTiles?: number; maxDiskPoints?: number });
   getTile(z: number, x: number, y: number): TerrariumTile | null;
   putTile(z: number, x: number, y: number, png: Uint8Array): TerrariumTile;
   getPoint(lat: number, lng: number, zoom: number): number | null;

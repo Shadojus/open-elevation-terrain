@@ -16,8 +16,9 @@ main{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:12px;padding:12p
 .ph{display:flex;justify-content:space-between;gap:8px;padding:5px 10px;font-size:11px;letter-spacing:.1em;color:var(--dim);border-bottom:1px solid var(--line);margin-top:0}
 .ctrl .ph:not(:first-child){border-top:1px solid var(--line);margin-top:10px}
 .cy{color:var(--cy)}.am{color:var(--am)}.rd{color:var(--rd)}
-.mapwrap{position:relative;height:min(52vh,460px)}
-#map{width:100%;height:100%;display:block;cursor:crosshair;touch-action:none}
+.panel{display:flex;flex-direction:column}
+.mapwrap{position:relative;flex:1;min-height:min(52vh,460px);overflow:hidden}
+#map{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:crosshair;touch-action:none}
 .tip{position:absolute;pointer-events:none;background:#000d;border:1px solid var(--am);color:var(--am);padding:2px 6px;font:11px ui-monospace,monospace;white-space:nowrap}
 .zoombtns{position:absolute;right:8px;top:8px;display:flex;flex-direction:column;gap:4px}
 button{background:#000a;color:var(--cy);border:1px solid var(--cy);width:28px;height:28px;cursor:pointer;font-size:15px}
@@ -42,4 +43,6 @@ output{color:var(--am);width:40px}
 .sr{position:absolute;left:-999px}
 footer{padding:10px 16px 18px;font-size:11px;color:var(--dim)}
 footer p{margin:0}
-@media(max-width:820px){main{grid-template-columns:1fr}.mapwrap{height:45vh}}
+#svg .ta{fill:var(--cy)}#svg .tb{fill:var(--am)}.busy #svg{opacity:.35}
+.wide-btn{width:100%;font-size:12px}
+@media(max-width:820px){main{grid-template-columns:minmax(0,1fr);padding:10px}.mapwrap{flex:none;height:56vh}header{flex-wrap:wrap;gap:6px}.ph{flex-wrap:wrap}.zoombtns button{width:40px;height:40px}input,select{font-size:16px;padding:6px}fieldset input{width:92px}label{font-size:12px}.wide-btn{height:40px}}

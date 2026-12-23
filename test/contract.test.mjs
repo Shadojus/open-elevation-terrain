@@ -303,6 +303,44 @@ test('upstream allowlist blocks everything except the Terrarium bucket, and live
   assert.ok(fb.elevationM > 3000);
 });
 
+// -------------------------------------------------------------- limits ---
+test('PNG decoder never inflates past the size announced in IHDR', () => {
+  const small = T.encodePng({ width: 4, height: 4, channels: 3, data: new Uint8Array(48) });
+  const idat = small.indexOf('IDAT') - 4, len = small.readUInt32BE(idat);
+  const body = deflateSync(Buffer.alloc(8 * 1024 * 1024));
+  const head = Buffer.alloc(4); head.writeUInt32BE(body.length);
+  const typed = Buffer.concat([Buffer.from('IDAT'), body]);
+  const crc = Buffer.alloc(4); crc.writeUInt32BE(T.crc32(typed));
+  const bomb = Buffer.concat([small.subarray(0, idat), head, typed, crc, small.subarray(idat + 12 + len)]);
+  assert.throws(() => T.decodePng(bomb), RangeError);
+  assert.equal(T.decodePng(small).width, 4);
+  assert.throws(() => T.decodePng(small, { maxPixels: 15 }), /dimensions/);
+});
+
+test('a long live path stays within the tile limit by using a coarser zoom', async () => {
+  const log = [];
+  const r = await T.elevationProfile([[0, -170], [10, 170]], { samples: 512, live: true, zoom: 12, fetchImpl: mockFetch(log), cache: new T.TileCache() });
+  assert.equal(r.samples.length, 512);
+  assert.ok(log.length > 0 && log.length <= T.MAX_TILES_PER_PATH, `${log.length} tiles`);
+  assert.equal(new Set(log).size, log.length, 'no tile is fetched twice');
+});
+
+test('SQLite cache drops its oldest points once full', () => {
+  const cache = new T.TileCache({ path: ':memory:', maxDiskPoints: 50 });
+  for (let i = 0; i < 400; i++) cache.putPoint(i / 10, 0, 12, i);
+  assert.equal(cache.stats().sqlitePoints, 50);
+  assert.equal(cache.getPoint(39.9, 0, 12), 399);
+  assert.equal(cache.getPoint(0, 0, 12), null);
+  cache.close();
+});
+
+test('RateLimiter memory is bounded', () => {
+  const rl = new RateLimiter({ max: 1, maxClients: 100 });
+  for (let i = 0; i < 1000; i++) rl.take(`10.0.${i >> 8}.${i & 255}`);
+  assert.equal(rl.hits.size, 100);
+  assert.equal(rl.take('10.0.3.231').ok, false, 'recent clients stay limited');
+});
+
 // -------------------------------------------------------------- server ---
 async function withServer(opts, fn) {
   const server = createServer(opts);

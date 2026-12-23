@@ -38,7 +38,13 @@ function httpsGetBuffer(urlObj, timeoutMs = 8000) {
           return reject(err);
         }
         const chunks = [];
-        res.on('data', (c) => chunks.push(c));
+        let size = 0;
+        res.on('data', (c) => {
+          size += c.length;
+          if (size > MAX_TILE_BYTES) return req.destroy(new Error('response too large'));
+          chunks.push(c);
+        });
+        res.on('error', (e) => { clearTimeout(timer); reject(e); });
         res.on('end', () => {
           clearTimeout(timer);
           const buf = Buffer.concat(chunks);
@@ -67,6 +73,10 @@ export const DEFAULT_ZOOM = 12;
 export const DEFAULT_REFRACTION_K = 0.13;
 export const ALLOWED_HOSTS = ['s3.amazonaws.com'];
 export const ALLOWED_PATH_PREFIX = '/elevation-tiles-prod/terrarium/';
+/** One profile / line of sight reads at most this many live tiles; longer paths use a coarser zoom. */
+export const MAX_TILES_PER_PATH = 48;
+const MAX_TILE_BYTES = 4 * 1024 * 1024;
+const TILE_LIMITS = { maxPixels: 1024 * 1024 };
 
 const DATA_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'data');
 const RAD = Math.PI / 180;
@@ -152,12 +162,14 @@ export const curvatureDropM = (d, k = DEFAULT_REFRACTION_K) => (d * d) / (2 * ef
 /**
  * Two-level cache: an in-memory LRU of decoded tiles plus an optional node:sqlite
  * store of raw tile PNGs and point lookups. With `path` set, cached tiles keep
- * working offline on later runs.
+ * working offline on later runs. The store is bounded: the oldest entries go first.
  */
 export class TileCache {
-  constructor({ path = null, maxMemoryTiles = 64 } = {}) {
+  constructor({ path = null, maxMemoryTiles = 64, maxDiskTiles = 10_000, maxDiskPoints = 200_000 } = {}) {
     this.mem = new Map();
     this.maxMemoryTiles = maxMemoryTiles;
+    this.maxDisk = { tiles: maxDiskTiles, points: maxDiskPoints };
+    this.writes = { tiles: 0, points: 0 };
     this.hits = 0; this.misses = 0;
     this.db = null;
     if (path) {
@@ -173,6 +185,11 @@ export class TileCache {
       this._putPoint = this.db.prepare('INSERT OR REPLACE INTO points (lat, lng, zoom, elevation_m, fetched_at) VALUES (?, ?, ?, ?, ?)');
     }
   }
+  _prune(table) {
+    if (!this.db || ++this.writes[table] % 200) return;
+    const over = this.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n - this.maxDisk[table];
+    if (over > 0) this.db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} ORDER BY fetched_at, rowid LIMIT ?)`).run(over);
+  }
   _remember(key, tile) {
     this.mem.delete(key); this.mem.set(key, tile);
     while (this.mem.size > this.maxMemoryTiles) this.mem.delete(this.mem.keys().next().value);
@@ -184,17 +201,18 @@ export class TileCache {
     const m = this.mem.get(key);
     if (m) { this.hits++; return this._remember(key, m); }
     const row = this._getTile?.get(z, x, y);
-    if (row) { this.hits++; return this._remember(key, decodeTerrarium(Buffer.from(row.png))); }
+    if (row) { this.hits++; return this._remember(key, decodeTerrarium(Buffer.from(row.png), TILE_LIMITS)); }
     this.misses++;
     return null;
   }
   putTile(z, x, y, png) {
-    const tile = decodeTerrarium(png);
+    const tile = decodeTerrarium(png, TILE_LIMITS);
     this._putTile?.run(z, x, y, png, Date.now());
+    this._prune('tiles');
     return this._remember(`${z}/${x}/${y}`, tile);
   }
   getPoint(lat, lng, zoom) { return this._getPoint?.get(+lat.toFixed(6), +lng.toFixed(6), zoom)?.elevation_m ?? null; }
-  putPoint(lat, lng, zoom, m) { this._putPoint?.run(+lat.toFixed(6), +lng.toFixed(6), zoom, m, Date.now()); }
+  putPoint(lat, lng, zoom, m) { this._putPoint?.run(+lat.toFixed(6), +lng.toFixed(6), zoom, m, Date.now()); this._prune('points'); }
   stats() {
     const c = (t) => this.db?.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n ?? 0;
     return { memoryTiles: this.mem.size, sqliteTiles: c('tiles'), sqlitePoints: c('points'), hits: this.hits, misses: this.misses, persistent: !!this.db };
@@ -232,7 +250,6 @@ export async function fetchTile(z, x, y, { fetchImpl = globalThis.fetch, cache =
           if ((e.status && e.status < 500) || attempt >= retries) throw new Error(`Terrain tile ${key}: ${e.message}`);
         }
       }
-      if (png.length > 4 * 1024 * 1024) throw new Error(`Terrain tile ${key}: response too large`);
       return cache.putTile(z, x, y, png);
     }
     let res;
@@ -246,8 +263,9 @@ export async function fetchTile(z, x, y, { fetchImpl = globalThis.fetch, cache =
       }
     }
     if (!res.ok) throw new Error(`Terrain tile ${key}: HTTP ${res.status}`);
+    if (Number(res.headers?.get?.('content-length')) > MAX_TILE_BYTES) throw new Error(`Terrain tile ${key}: response too large`);
     const png = Buffer.from(await res.arrayBuffer());
-    if (png.length > 4 * 1024 * 1024) throw new Error(`Terrain tile ${key}: response too large`);
+    if (png.length > MAX_TILE_BYTES) throw new Error(`Terrain tile ${key}: response too large`);
     return cache.putTile(z, x, y, png);
   })();
   inflight.set(key, p);
@@ -263,6 +281,14 @@ function sampleTile(tile, px, py) {
 }
 
 const clampZoom = (z) => Math.max(0, Math.min(MAX_ZOOM, Math.trunc(Number.isFinite(+z) ? +z : DEFAULT_ZOOM)));
+
+/** Lower `zoom` until the path touches at most MAX_TILES_PER_PATH tiles. */
+function boundedZoom(points, zoom) {
+  let z = clampZoom(zoom);
+  const count = () => new Set(points.map((p) => { const t = tileFor(p.lat, p.lng, z); return `${t.x}/${t.y}`; })).size;
+  while (z > 0 && count() > MAX_TILES_PER_PATH) z--;
+  return z;
+}
 
 function pickProfileZoom(points) {
   for (let z = DEFAULT_ZOOM; z > 4; z--) {
@@ -361,6 +387,7 @@ async function prefetchTiles(points, { live = false, zoom = DEFAULT_ZOOM, fetchI
 }
 
 async function elevations(points, opts = {}) {
+  if (opts.live) opts = { ...opts, zoom: boundedZoom(points, opts.zoom ?? DEFAULT_ZOOM) };
   await prefetchTiles(points, opts);
   const out = [];
   for (const p of points) out.push(await getElevation(p.lat, p.lng, opts));

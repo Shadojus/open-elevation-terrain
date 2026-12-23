@@ -22,15 +22,18 @@ export function rateKey(addr = '') {
 }
 
 export class RateLimiter {
-  constructor({ max = 120, windowMs = 60_000, now = Date.now } = {}) {
-    this.max = max; this.windowMs = windowMs; this.now = now; this.hits = new Map();
+  constructor({ max = 120, windowMs = 60_000, now = Date.now, maxClients = 10_000 } = {}) {
+    this.maxClients = maxClients; this.max = max; this.windowMs = windowMs; this.now = now; this.hits = new Map();
   }
   take(addr, cost = 1) {
     const k = rateKey(addr), t = this.now();
     let e = this.hits.get(k);
-    if (!e || t - e.start >= this.windowMs) { e = { start: t, n: 0 }; this.hits.set(k, e); }
+    if (!e || t - e.start >= this.windowMs) {
+      e = { start: t, n: 0 };
+      this.hits.delete(k); this.hits.set(k, e); // oldest window first
+      if (this.hits.size > this.maxClients) this.hits.delete(this.hits.keys().next().value);
+    }
     e.n += cost;
-    if (this.hits.size > 10_000) for (const [kk, v] of this.hits) if (t - v.start >= this.windowMs) this.hits.delete(kk);
     return { ok: e.n <= this.max, remaining: Math.max(0, this.max - e.n), resetMs: e.start + this.windowMs - t };
   }
 }
@@ -45,7 +48,7 @@ export function openApi() {
   const lat = (n = 'lat') => q(n, { type: 'number', minimum: -90, maximum: 90 }, 'Latitude (WGS84 degrees)', true);
   const lng = (n = 'lng') => q(n, { type: 'number', minimum: -180, maximum: 180 }, 'Longitude (WGS84 degrees); `lon` is accepted too', true);
   const live = q('live', { type: 'boolean', default: false }, 'Decode live AWS Terrain Tiles (Terrarium PNG) instead of the bundled 1° grid');
-  const zoom = q('zoom', { type: 'integer', minimum: 0, maximum: MAX_ZOOM, default: DEFAULT_ZOOM }, 'Tile zoom for live lookups');
+  const zoom = q('zoom', { type: 'integer', minimum: 0, maximum: MAX_ZOOM, default: DEFAULT_ZOOM }, 'Tile zoom for live lookups; paths that would touch more than 48 tiles use a coarser zoom');
   return {
     openapi: '3.1.0',
     info: {
@@ -122,13 +125,13 @@ export function createServer({ limiter = new RateLimiter(), fetchImpl, cache = n
       ETag: etag, ...extra,
     };
     const inm = req.headers['if-none-match'];
-    if (status === 200 && inm && inm.split(/\s*,\s*/).some((t) => t === etag || t === `W/${etag}` || t === '*')) { res.writeHead(304, headers); return res.end(); }
+    if (status === 200 && inm && inm.split(',').map((t) => t.trim()).some((t) => t === etag || t === `W/${etag}` || t === '*')) { res.writeHead(304, headers); return res.end(); }
     res.writeHead(status, headers);
     res.end(req.method === 'HEAD' ? undefined : payload);
   };
   const err = (req, res, status, message) => json(req, res, status, { error: message }, { 'Cache-Control': 'no-store' });
 
-  return http.createServer(async (req, res) => {
+  return http.createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, async (req, res) => {
     try {
       if (req.method === 'OPTIONS') {
         res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS', 'Access-Control-Allow-Headers': 'If-None-Match', 'Access-Control-Max-Age': '86400' });
@@ -136,7 +139,9 @@ export function createServer({ limiter = new RateLimiter(), fetchImpl, cache = n
       }
       if (req.method !== 'GET' && req.method !== 'HEAD') return err(req, res, 405, 'method not allowed');
       const url = new URL(req.url, 'http://localhost');
-      const p = url.pathname.replace(/\/+$/, '') || '/';
+      let end = url.pathname.length;
+      while (end > 1 && url.pathname[end - 1] === '/') end--;
+      const p = url.pathname.slice(0, end);
       const sp = url.searchParams;
       const live = allowLive && bool(sp.get('live'));
       const rl = limiter.take(req.socket.remoteAddress, live ? 5 : 1);
