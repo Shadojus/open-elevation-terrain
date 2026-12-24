@@ -3,34 +3,43 @@
 import { pathToFileURL } from 'node:url';
 import { realpathSync } from 'node:fs';
 import {
-  VERSION, getElevation, elevationProfile, terrainSlope, lineOfSight, listLandmarks, nearestLandmarks, toNumber, TileCache,
+  VERSION, getElevation, elevationProfile, terrainSlope, lineOfSight, listLandmarks, nearestLandmarks, listSightlineRoutes, toNumber, TileCache,
 } from './index.mjs';
 
 const HELP = `open-elevation-terrain ${VERSION}
 
 Usage:
   open-elevation-terrain elevation <lat,lng | lat lng>                 [--live] [--zoom 12]
-  open-elevation-terrain profile <lat,lng | lat lng> ...               [--samples 32] [--live]
-  open-elevation-terrain slope <lat,lng | lat lng>                     [--spacing 90] [--live]
-  open-elevation-terrain los <lat,lng | lat lng> <lat,lng | lat lng>   [--observer-height 2] [--target-height 2] [--k 0.13] [--samples 48] [--live]
-  open-elevation-terrain landmarks [query]                             [--kind peak] [--near lat,lng] [--limit 20]
-  open-elevation-terrain serve                                         [--port 8787] [--host 127.0.0.1]
-  open-elevation-terrain --mcp                                         (MCP stdio server, protocol 2024-11-05)
+  open-elevation-terrain profile <lat,lng | lat lng> ...               [--samples 32] [--live] [--zoom 12]
+  open-elevation-terrain slope <lat,lng | lat lng>                     [--spacing 90] [--live] [--zoom 12]
+  open-elevation-terrain los <lat,lng | lat lng> <lat,lng | lat lng>   [--observer-height 2] [--target-height 2] [--k 0.13] [--samples 48] [--live] [--zoom 12]
+  open-elevation-terrain landmarks [query]                             [--kind peak] [--country CH] [--near lat,lng] [--limit 20]
+  open-elevation-terrain routes                                        (example sightlines to try with los)
+  open-elevation-terrain serve                                         [--port 8787] [--host 127.0.0.1] [--no-live]
+  open-elevation-terrain --mcp                                         (MCP stdio server)
 
 Options:
   --live           decode live AWS Terrain Tiles (default: bundled offline 1° grid)
   --cache <file>   persist fetched tiles/points in a node:sqlite database (reused offline)
+  --no-live        serve: answer from the bundled grid only, never contact AWS
   --json           machine-readable output
+  --version        print the version
 `;
 
+const SWITCHES = ['live', 'no-live', 'json', 'mcp', 'help', 'version'];
+const OPTIONS = ['zoom', 'samples', 'spacing', 'observer-height', 'target-height', 'k', 'kind', 'country', 'near', 'limit', 'port', 'host', 'cache'];
+
+/** Splits argv into positionals and flags. An unknown flag or one without its value is an error, never ignored. */
 export function parseArgs(argv) {
   const pos = [], flags = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--')) {
       const k = a.slice(2);
-      if (['live', 'json', 'mcp', 'help'].includes(k)) flags[k] = true;
-      else if (k === 'near' && argv[i + 1] && !String(argv[i + 1]).includes(',') && argv[i + 2] && !String(argv[i + 2]).startsWith('-')) {
+      if (SWITCHES.includes(k)) flags[k] = true;
+      else if (!OPTIONS.includes(k)) throw new RangeError(`unknown option ${a} (see --help)`);
+      else if (argv[i + 1] === undefined || String(argv[i + 1]).startsWith('--')) throw new RangeError(`option ${a} needs a value`);
+      else if (k === 'near' && !String(argv[i + 1]).includes(',') && argv[i + 2] !== undefined && !String(argv[i + 2]).startsWith('--')) {
         flags[k] = `${argv[i + 1]},${argv[i + 2]}`;
         i += 2;
       } else {
@@ -65,12 +74,18 @@ export function parsePoints(tokens) {
 const optNum = (v, d) => (v === undefined ? d : toNumber(v));
 
 export async function run(argv, { out = (s) => process.stdout.write(s + '\n'), fetchImpl } = {}) {
-  const { pos, flags } = parseArgs(argv);
+  let pos, flags;
+  try { ({ pos, flags } = parseArgs(argv)); } catch (e) {
+    const json = argv.includes('--json');
+    (json ? out : (s) => process.stderr.write(s + '\n'))(json ? JSON.stringify({ error: e.message }) : `error: ${e.message}`);
+    return 2;
+  }
   const [cmd, ...rest] = pos;
-  if (flags.mcp) { const { serveStdio } = await import('./mcp.mjs'); serveStdio(); return 0; }
-  if (flags.help || !cmd) { out(HELP); return cmd || flags.help ? 0 : 1; }
+  if (flags.version) { out(VERSION); return 0; }
+  if (flags.help || (!cmd && !flags.mcp)) { out(HELP); return flags.help ? 0 : 1; }
   const cache = new TileCache({ path: flags.cache ?? null });
-  const o = { live: !!flags.live, zoom: flags.zoom === undefined ? undefined : Number(flags.zoom), fetchImpl, cache };
+  if (flags.mcp) { const { serveStdio } = await import('./mcp.mjs'); serveStdio({ cache }); return 0; }
+  const o = { live: !!flags.live, zoom: flags.zoom, fetchImpl, cache };
   const show = (obj, line) => out(flags.json ? JSON.stringify(obj, null, 2) : line(obj));
   try {
     switch (cmd) {
@@ -94,7 +109,7 @@ export async function run(argv, { out = (s) => process.stdout.write(s + '\n'), f
       case 'slope': {
         const pts = parsePoints(rest);
         if (pts.length !== 1) throw new RangeError('slope needs one point (<lat>,<lng> or <lat> <lng>)');
-        const r = await terrainSlope(pts[0].lat, pts[0].lng, { ...o, spacingM: flags.spacing === undefined ? undefined : Number(flags.spacing) });
+        const r = await terrainSlope(pts[0].lat, pts[0].lng, { ...o, spacingM: optNum(flags.spacing, undefined) });
         show(r, (x) => `slope ${x.slopeDeg}° (${x.slopePct}%)  aspect ${x.aspectDeg ?? '—'}° ${x.aspectCardinal ?? 'flat'}  elevation ${x.elevationM} m  spacing ${x.spacingM} m  (${x.source})`);
         break;
       }
@@ -109,7 +124,7 @@ export async function run(argv, { out = (s) => process.stdout.write(s + '\n'), f
         break;
       }
       case 'landmarks': {
-        const limit = optNum(flags.limit, 20);
+        const limit = flags.limit ?? 20;
         let items;
         if (flags.near) {
           const nearPt = parsePoints([flags.near])[0];
@@ -120,10 +135,16 @@ export async function run(argv, { out = (s) => process.stdout.write(s + '\n'), f
         show(items, (xs) => xs.map((l) => `${l.id.padEnd(20)} ${String(l.elevationM).padStart(7)} m  dem ${String(l.demElevationM).padStart(7)} m  ${l.kind.padEnd(10)} ${l.country}  ${l.name}${l.distanceKm !== undefined ? `  ${l.distanceKm} km` : ''}`).join('\n'));
         break;
       }
+      case 'routes': {
+        const routes = listSightlineRoutes();
+        show(routes, (xs) => xs.map((r) => `${r.id.padEnd(28)} ${r.lat1},${r.lon1} ${r.lat2},${r.lon2}  --observer-height ${r.obsH} --target-height ${r.tgtH}  ${r.en}`).join('\n'));
+        break;
+      }
       case 'serve': {
         const { listen } = await import('./server.mjs');
-        const port = optNum(flags.port, Number(process.env.PORT) || 8787), host = flags.host ?? '127.0.0.1';
-        await listen({ port, host, cache });
+        const port = optNum(flags.port, optNum(process.env.PORT || undefined, 8787)), host = flags.host ?? '127.0.0.1';
+        if (!(Number.isInteger(port) && port >= 0 && port <= 65535)) throw new RangeError('port must be an integer in 0..65535');
+        await listen({ port, host, cache, allowLive: !flags['no-live'] });
         out(`open-elevation-terrain ${VERSION} listening on http://${host.includes(':') ? `[${host}]` : host}:${port}`);
         return 0;
       }

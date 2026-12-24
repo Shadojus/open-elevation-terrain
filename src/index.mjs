@@ -1,10 +1,7 @@
 // @shadojus/open-elevation-terrain — zero-dependency elevation, profiles, slope and
 // curvature/refraction-aware line of sight. Offline by default (bundled global grid);
 // `live: true` decodes AWS Terrain Tiles (Terrarium PNG) with the in-repo PNG decoder.
-import dns from 'node:dns';
 import { readFileSync } from 'node:fs';
-import zlib from 'node:zlib';
-try { dns.setDefaultResultOrder('ipv4first'); } catch { /* ignore */ }
 import https from 'node:https';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +9,24 @@ import {
   decodeTerrarium, tileFor, tileUrl, metersPerPixel, TILE_SIZE, MAX_ZOOM, TERRARIUM_URL,
 } from './terrarium.mjs';
 
+export * from './terrarium.mjs';
+
+export const VERSION = '1.1.0';
+export const EARTH_RADIUS_M = 6371000;
+export const DEFAULT_ZOOM = 12;
+export const DEFAULT_REFRACTION_K = 0.13;
+export const ALLOWED_HOSTS = ['s3.amazonaws.com'];
+export const ALLOWED_PATH_PREFIX = '/elevation-tiles-prod/terrarium/';
+/** One profile / line of sight reads at most this many live tiles; longer paths use a coarser zoom. */
+export const MAX_TILES_PER_PATH = 48;
+/** Fewest terrain samples a line of sight is judged on. */
+export const MIN_LOS_SAMPLES = 16;
+/** Live tile downloads that may run or wait at the same time, across all callers. */
+const MAX_UPSTREAM = 16, MAX_UPSTREAM_QUEUE = 512;
+const MAX_TILE_BYTES = 4 * 1024 * 1024;
+const TILE_LIMITS = { maxPixels: 1024 * 1024 };
+
+/** GET over HTTPS without following redirects; the body is capped at MAX_TILE_BYTES. */
 function httpsGetBuffer(urlObj, timeoutMs = 8000) {
   return new Promise((resolve, reject) => {
     const req = https.get(
@@ -21,7 +36,6 @@ function httpsGetBuffer(urlObj, timeoutMs = 8000) {
         servername: urlObj.hostname,
         path: urlObj.pathname + urlObj.search,
         agent: false,
-        family: 4,
         headers: {
           Host: urlObj.hostname,
           Connection: 'close',
@@ -64,23 +78,6 @@ function httpsGetBuffer(urlObj, timeoutMs = 8000) {
     });
   });
 }
-
-export * from './terrarium.mjs';
-
-export const VERSION = '1.0.0';
-export const EARTH_RADIUS_M = 6371000;
-export const DEFAULT_ZOOM = 12;
-export const DEFAULT_REFRACTION_K = 0.13;
-export const ALLOWED_HOSTS = ['s3.amazonaws.com'];
-export const ALLOWED_PATH_PREFIX = '/elevation-tiles-prod/terrarium/';
-/** One profile / line of sight reads at most this many live tiles; longer paths use a coarser zoom. */
-export const MAX_TILES_PER_PATH = 48;
-/** Fewest terrain samples a line of sight is judged on. */
-export const MIN_LOS_SAMPLES = 16;
-/** Live tile downloads that may run or wait at the same time, across all callers. */
-const MAX_UPSTREAM = 16, MAX_UPSTREAM_QUEUE = 512;
-const MAX_TILE_BYTES = 4 * 1024 * 1024;
-const TILE_LIMITS = { maxPixels: 1024 * 1024 };
 
 const DATA_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'data');
 const RAD = Math.PI / 180;
@@ -250,7 +247,7 @@ export class TileCache {
 }
 
 const defaultCache = new TileCache();
-const inflight = new Map();
+const inflight = new WeakMap(); // cache -> Map(tile key -> pending download)
 
 const upstream = { active: 0, waiting: [] };
 /** Run `job` once fewer than MAX_UPSTREAM downloads are active. */
@@ -284,7 +281,9 @@ export async function fetchTile(z, x, y, { fetchImpl = globalThis.fetch, cache =
   const hit = cache.getTile(z, x, y);
   if (hit) return hit;
   const key = `${z}/${x}/${y}`;
-  if (inflight.has(key)) return inflight.get(key);
+  let pending = inflight.get(cache);
+  if (!pending) inflight.set(cache, (pending = new Map()));
+  if (pending.has(key)) return pending.get(key);
   const p = withUpstreamSlot(async () => {
     const url = assertAllowedUrl(tileUrl(z, x, y, TERRARIUM_URL));
     if (!fetchImpl || fetchImpl === globalThis.fetch) {
@@ -302,7 +301,7 @@ export async function fetchTile(z, x, y, { fetchImpl = globalThis.fetch, cache =
     let res;
     for (let attempt = 1; ; attempt++) {
       try {
-        res = await fetchImpl(url.href, { signal: AbortSignal.timeout(timeoutMs), headers: { 'User-Agent': `open-elevation-terrain/${VERSION}` } });
+        res = await fetchImpl(url.href, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs), headers: { 'User-Agent': `open-elevation-terrain/${VERSION}` } });
         if (res.status >= 500 && attempt < retries) continue;
         break;
       } catch (e) {
@@ -315,8 +314,8 @@ export async function fetchTile(z, x, y, { fetchImpl = globalThis.fetch, cache =
     if (png.length > MAX_TILE_BYTES) throw new Error(`Terrain tile ${key}: response too large`);
     return cache.putTile(z, x, y, png);
   });
-  inflight.set(key, p);
-  try { return await p; } finally { inflight.delete(key); }
+  pending.set(key, p);
+  try { return await p; } finally { pending.delete(key); }
 }
 
 function sampleTile(tile, px, py) {
@@ -327,7 +326,13 @@ function sampleTile(tile, px, py) {
   return (g(x0, y0) * (1 - tx) + g(x0 + 1, y0) * tx) * (1 - ty) + (g(x0, y0 + 1) * (1 - tx) + g(x0 + 1, y0 + 1) * tx) * ty;
 }
 
-const clampZoom = (z) => Math.max(0, Math.min(MAX_ZOOM, Math.trunc(Number.isFinite(+z) ? +z : DEFAULT_ZOOM)));
+/** Zoom 0..MAX_ZOOM; undefined or null means the default, anything that is not a number is an error. */
+function clampZoom(z) {
+  if (z === undefined || z === null) return DEFAULT_ZOOM;
+  const n = toNumber(z);
+  if (!Number.isFinite(n)) throw new RangeError(`zoom must be a number in 0..${MAX_ZOOM}`);
+  return Math.max(0, Math.min(MAX_ZOOM, Math.trunc(n)));
+}
 
 /** Lower `zoom` until the path touches at most MAX_TILES_PER_PATH tiles. */
 function boundedZoom(points, zoom) {
@@ -337,108 +342,90 @@ function boundedZoom(points, zoom) {
   return z;
 }
 
-function pickProfileZoom(points) {
-  for (let z = DEFAULT_ZOOM; z > 4; z--) {
-    const tiles = new Set();
-    const limit = z >= 7 ? 1 : 2;
-    for (const p of points) {
-      const t = tileFor(p.lat, p.lng, z);
-      tiles.add(`${t.x}/${t.y}`);
-      if (tiles.size > limit) break;
-    }
-    if (tiles.size <= limit) return z;
-  }
-  return 4;
+/** A count: undefined or null means `dflt`, a number is cut to 1..max, anything else is an error. */
+function countOf(v, name, dflt, max) {
+  if (v === undefined || v === null) return dflt;
+  const n = toNumber(v);
+  if (!Number.isFinite(n)) throw new RangeError(`${name} must be a number`);
+  return Math.max(1, Math.min(max, Math.trunc(n)));
 }
 
 // ------------------------------------------------------------ public API ---
-/**
- * Elevation (m above mean sea level; negative for bathymetry) at a point.
- * @param {number} lat @param {number} lng
- * @param {{ live?: boolean, zoom?: number, fetchImpl?: typeof fetch, cache?: TileCache }} [opts]
- */
-export async function getElevation(lat, lng, { live = false, zoom = DEFAULT_ZOOM, fetchImpl, cache = defaultCache } = {}) {
-  ({ lat, lng } = validLatLng(lat, lng));
-  const z = clampZoom(zoom);
-  const t = tileFor(lat, lng, z);
-  const cachedTile = cache.getTile(z, t.x, t.y);
-  if (live || cachedTile) {
-    const pointHit = cache.getPoint(lat, lng, z);
-    if (pointHit !== null && !live) {
-      return { lat, lng, elevationM: round1(pointHit), source: 'cache', zoom: z, resolutionM: round1(metersPerPixel(lat, z)), attribution: ATTRIBUTION };
-    }
-    try {
-      const tile = cachedTile ?? (await fetchTile(z, t.x, t.y, { fetchImpl, cache }));
-      const m = sampleTile(tile, t.px, t.py);
-      cache.putPoint(lat, lng, z, m);
-      return {
-        lat,
-        lng,
-        elevationM: round1(m),
-        source: live ? 'terrarium' : 'cache',
-        zoom: z,
-        tile: { z, x: t.x, y: t.y },
-        resolutionM: round1(metersPerPixel(lat, z)),
-        attribution: ATTRIBUTION,
-      };
-    } catch (e) {
-      const grid = loadGrid();
-      return {
-        lat,
-        lng,
-        elevationM: round1(gridElevation(lat, lng, grid)),
-        source: 'offline-grid',
-        fallback: true,
-        liveError: e.message,
-        zoom: null,
-        resolutionM: Math.round(grid.resDeg * 111320),
-        attribution: ATTRIBUTION,
-      };
-    }
-  }
-  const grid = loadGrid();
-  return { lat, lng, elevationM: round1(gridElevation(lat, lng, grid)), source: 'grid', zoom: null, resolutionM: Math.round(grid.resDeg * 111320), attribution: ATTRIBUTION };
-}
-
 const round1 = (v) => Math.round(v * 10) / 10;
 const round2 = (v) => Math.round(v * 100) / 100;
 
-async function prefetchTiles(points, { live = false, zoom = DEFAULT_ZOOM, fetchImpl, cache = defaultCache, concurrency = 8 } = {}) {
-  if (!live || !Array.isArray(points) || !points.length) return;
-  const z = clampZoom(zoom);
-  const unique = new Map();
-  for (const p of points) {
-    const pt = validLatLng(p.lat, p.lng);
-    const t = tileFor(pt.lat, pt.lng, z);
-    const key = `${z}/${t.x}/${t.y}`;
-    if (!unique.has(key) && !cache.getTile(z, t.x, t.y)) {
-      unique.set(key, { z, x: t.x, y: t.y });
-    }
-  }
-  const list = [...unique.values()];
-  if (!list.length) return;
-  let next = 0;
-  const workers = Math.max(1, Math.min(concurrency, list.length));
-  await Promise.all(
-    Array.from({ length: workers }, async () => {
-      while (next < list.length) {
-        const { z: tz, x, y } = list[next++];
-        try {
-          await fetchTile(tz, x, y, { fetchImpl, cache });
-        } catch {
-          // Handled per-sample with offline-grid fallback in getElevation
-        }
-      }
-    }),
-  );
+/** A sample of the bundled grid; `fallback` carries the reason when live tiles were asked for but unavailable. */
+function gridResult(lat, lng, fallback) {
+  const grid = loadGrid();
+  return {
+    lat, lng, elevationM: round1(gridElevation(lat, lng, grid)),
+    source: fallback ? 'offline-grid' : 'grid',
+    ...(fallback ? { fallback: true, liveError: fallback } : {}),
+    zoom: null, resolutionM: Math.round(grid.resDeg * 111320), attribution: ATTRIBUTION,
+  };
 }
 
-async function elevations(points, opts = {}) {
-  if (opts.live) opts = { ...opts, zoom: boundedZoom(points, opts.zoom ?? DEFAULT_ZOOM) };
-  await prefetchTiles(points, opts);
+async function pointElevation(lat, lng, { live, z, fetchImpl, cache }) {
+  const t = tileFor(lat, lng, z);
+  const cachedTile = cache.getTile(z, t.x, t.y);
+  if (!live && !cachedTile) return gridResult(lat, lng);
+  const base = { lat, lng, zoom: z, resolutionM: round1(metersPerPixel(lat, z)), attribution: ATTRIBUTION };
+  if (!live) {
+    const pointHit = cache.getPoint(lat, lng, z);
+    if (pointHit !== null) return { ...base, elevationM: round1(pointHit), source: 'cache' };
+  }
+  let tile;
+  try { tile = cachedTile ?? (await fetchTile(z, t.x, t.y, { fetchImpl, cache })); } catch (e) { return gridResult(lat, lng, e.message); }
+  const m = sampleTile(tile, t.px, t.py);
+  cache.putPoint(lat, lng, z, m);
+  return { ...base, elevationM: round1(m), source: live ? 'terrarium' : 'cache', tile: { z, x: t.x, y: t.y } };
+}
+
+/**
+ * Elevation (m above mean sea level; negative for bathymetry) at a point.
+ * Without `live` the bundled 1° grid answers, or a tile that is already in `cache`.
+ * With `live` a failed download falls back to the grid and says so (`fallback`, `liveError`).
+ * @param {number} lat @param {number} lng
+ * @param {{ live?: boolean, zoom?: number, fetchImpl?: typeof fetch, cache?: TileCache }} [opts]
+ */
+export async function getElevation(lat, lng, { live = false, zoom, fetchImpl, cache = defaultCache } = {}) {
+  ({ lat, lng } = validLatLng(lat, lng));
+  return pointElevation(lat, lng, { live: live === true, z: clampZoom(zoom), fetchImpl, cache });
+}
+
+async function prefetchTiles(points, { z, fetchImpl, cache, concurrency = 8 }) {
+  const unique = new Map();
+  for (const p of points) {
+    const t = tileFor(p.lat, p.lng, z);
+    const key = `${t.x}/${t.y}`;
+    if (!unique.has(key) && !cache.getTile(z, t.x, t.y)) unique.set(key, t);
+  }
+  const list = [...unique.values()];
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, list.length) }, async () => {
+    while (next < list.length) {
+      const { x, y } = list[next++];
+      try { await fetchTile(z, x, y, { fetchImpl, cache }); } catch { /* reported per sample below */ }
+    }
+  }));
+}
+
+/**
+ * Elevations for the samples of one path. A path is never a mix of sources: it is read
+ * from tiles only when every sample has one, and from the bundled grid otherwise.
+ */
+async function elevations(points, { live = false, zoom, fetchImpl, cache = defaultCache } = {}) {
+  let z = clampZoom(zoom);
+  if (live) {
+    z = boundedZoom(points, z);
+    await prefetchTiles(points, { z, fetchImpl, cache });
+  } else if (!points.every((p) => { const t = tileFor(p.lat, p.lng, z); return cache.getTile(z, t.x, t.y); })) {
+    return points.map((p) => gridResult(p.lat, p.lng));
+  }
   const out = [];
-  for (const p of points) out.push(await getElevation(p.lat, p.lng, opts));
-  return out;
+  for (const p of points) out.push(await pointElevation(p.lat, p.lng, { live, z, fetchImpl, cache }));
+  const fb = out.find((e) => e.fallback);
+  return fb ? points.map((p) => gridResult(p.lat, p.lng, fb.liveError)) : out;
 }
 
 /** Evenly spaced samples (by distance) along a great-circle polyline. */
@@ -470,8 +457,7 @@ export function samplePolyline(points, samples) {
 export async function elevationProfile(points, { samples = 32, live = false, zoom, fetchImpl, cache } = {}) {
   if (!Array.isArray(points)) throw new TypeError('points must be an array');
   const { samples: path, totalM } = samplePolyline(points, samples);
-  const z = zoom ?? (live ? pickProfileZoom(path) : DEFAULT_ZOOM);
-  const els = await elevations(path, { live, zoom: z, fetchImpl, cache });
+  const els = await elevations(path, { live: live === true, zoom, fetchImpl, cache });
   let gain = 0, loss = 0, maxGrade = 0;
   const rows = path.map((p, i) => {
     const e = els[i].elevationM;
@@ -485,14 +471,14 @@ export async function elevationProfile(points, { samples = 32, live = false, zoo
     return { lat: +p.lat.toFixed(6), lng: +p.lng.toFixed(6), distanceM: round1(p.distanceM), elevationM: e, gradePct: round2(gradePct) };
   });
   const zs = rows.map((r) => r.elevationM);
-  const fb = els.find((e) => e.fallback);
+  const fb = els[0].fallback ? els[0] : null;
   return {
     distanceM: round1(totalM), distanceKm: Math.round(totalM) / 1000,
     gainM: round1(gain), lossM: round1(loss),
     minM: Math.min(...zs), maxM: Math.max(...zs), startM: zs[0], endM: zs.at(-1),
     avgGradePct: totalM > 0 ? round2(((zs.at(-1) - zs[0]) / totalM) * 100) : 0,
     maxGradePct: round2(maxGrade),
-    source: fb ? 'offline-grid' : els[0].source,
+    source: els[0].source, zoom: els[0].zoom,
     ...(fb ? { fallback: true, liveError: fb.liveError } : {}),
     attribution: ATTRIBUTION,
     samples: rows,
@@ -516,26 +502,30 @@ export function hornSlope(z, spacingM) {
   return { slopeDeg, slopePct: grad * 100, aspectDeg, dzdx, dzdy };
 }
 
-export async function terrainSlope(lat, lng, { live = false, zoom = DEFAULT_ZOOM, spacingM, fetchImpl, cache } = {}) {
+export async function terrainSlope(lat, lng, { live = false, zoom, spacingM, fetchImpl, cache = defaultCache } = {}) {
   ({ lat, lng } = validLatLng(lat, lng));
   if (spacingM !== undefined && spacingM !== null) spacingM = numberIn(spacingM, 'spacingM', 1, 200_000);
-  const z = clampZoom(zoom);
-  const probe = await getElevation(lat, lng, { live, zoom: z, fetchImpl, cache });
-  const isGrid = probe.source === 'grid' || probe.source === 'offline-grid';
-  const s = spacingM ?? (isGrid ? loadGrid().resDeg * 111320 : Math.max(10, metersPerPixel(lat, z)));
-  const dLat = (s / EARTH_RADIUS_M) / RAD;
-  const dLng = dLat / Math.max(1e-6, Math.cos(lat * RAD));
-  const pts = [];
-  for (const dy of [1, 0, -1]) for (const dx of [-1, 0, 1]) pts.push({ lat: Math.max(-90, Math.min(90, lat + dy * dLat)), lng: wrapLng(lng + dx * dLng) });
-  const els = await elevations(pts, { live: live && !probe.fallback, zoom: z, fetchImpl, cache });
+  const z = clampZoom(zoom), isGrid = (e) => e.source === 'grid' || e.source === 'offline-grid';
+  const probe = await pointElevation(lat, lng, { live: live === true, z, fetchImpl, cache });
+  let onGrid = isGrid(probe), fb = probe.fallback ? probe : null, s, els;
+  for (;;) {
+    // the kernel spans one grid cell or one tile pixel, unless the caller names a spacing
+    s = spacingM ?? (onGrid ? loadGrid().resDeg * 111320 : Math.max(10, metersPerPixel(lat, z)));
+    const dLat = (s / EARTH_RADIUS_M) / RAD;
+    const dLng = dLat / Math.max(1e-6, Math.cos(lat * RAD));
+    const pts = [];
+    for (const dy of [1, 0, -1]) for (const dx of [-1, 0, 1]) pts.push({ lat: Math.max(-90, Math.min(90, lat + dy * dLat)), lng: wrapLng(lng + dx * dLng) });
+    els = onGrid ? pts.map((p) => gridResult(p.lat, p.lng, fb?.liveError)) : await elevations(pts, { live: live === true, zoom: z, fetchImpl, cache });
+    if (onGrid || !isGrid(els[0])) break;
+    onGrid = true; fb = els[0].fallback ? els[0] : null; // a neighbour had no tile: use the grid for the whole kernel
+  }
   const r = hornSlope(els.map((e) => e.elevationM), s);
-  const fb = probe.fallback ? probe : els.find((e) => e.fallback);
   return {
     lat, lng, elevationM: els[4].elevationM,
     slopeDeg: round2(r.slopeDeg), slopePct: round2(r.slopePct),
     aspectDeg: r.aspectDeg === null ? null : round1(r.aspectDeg), aspectCardinal: cardinal(r.aspectDeg),
     spacingM: round1(s),
-    source: fb ? 'offline-grid' : probe.source,
+    source: els[4].source, zoom: els[4].zoom,
     ...(fb ? { fallback: true, liveError: fb.liveError } : {}),
     attribution: ATTRIBUTION,
   };
@@ -558,16 +548,23 @@ export async function lineOfSight(observer, target, {
   if (!(refractionK >= 0 && refractionK < 1)) throw new RangeError('refractionK must be in [0, 1)');
   observerHeightM = numberIn(observerHeightM, 'observerHeightM', 0, 100_000);
   targetHeightM = numberIn(targetHeightM, 'targetHeightM', 0, 100_000);
-  // Too few samples would skip the terrain in between and report a clear view.
-  if (!Array.isArray(given)) samples = Math.max(MIN_LOS_SAMPLES, toNumber(samples));
+  const hasGiven = given !== undefined && given !== null;
+  if (hasGiven) {
+    // one ground elevation per sample, both ends included; their count is the sample count
+    if (!Array.isArray(given) || given.length < 2 || given.length > 1024) throw new RangeError('elevations must be an array of 2..1024 numbers');
+    given = given.map((e) => numberIn(e, 'elevations[]', -12_000, 100_000));
+    samples = given.length;
+  } else {
+    // Too few samples would skip the terrain in between and report a clear view.
+    samples = Math.max(MIN_LOS_SAMPLES, toNumber(samples));
+  }
   const { samples: path, totalM: D } = samplePolyline([o, t], samples);
-  const z = zoom ?? (live ? pickProfileZoom(path) : DEFAULT_ZOOM);
-  const els = Array.isArray(given) && given.length === path.length
-    ? given.map((e) => ({ elevationM: Number(e), source: 'given' }))
-    : await elevations(path, { live, zoom: z, fetchImpl, cache });
+  const els = hasGiven
+    ? given.map((e) => ({ elevationM: e, source: 'given', zoom: null }))
+    : await elevations(path, { live: live === true, zoom, fetchImpl, cache });
   const ground = els.map((e) => (seaSurface ? Math.max(0, e.elevationM) : e.elevationM));
-  if (Number.isFinite(observerElevationM)) ground[0] = observerElevationM;
-  if (Number.isFinite(targetElevationM)) ground[ground.length - 1] = targetElevationM;
+  if (observerElevationM !== undefined && observerElevationM !== null) ground[0] = numberIn(observerElevationM, 'observerElevationM', -12_000, 100_000);
+  if (targetElevationM !== undefined && targetElevationM !== null) ground[ground.length - 1] = numberIn(targetElevationM, 'targetElevationM', -12_000, 100_000);
   const Re = effectiveRadius(refractionK);
   const eyeO = ground[0] + observerHeightM, eyeT = ground.at(-1) + targetHeightM;
   let maxObs = -Infinity, blockedAt = null;
@@ -583,7 +580,7 @@ export async function lineOfSight(observer, target, {
     return { distanceKm: Math.round(d) / 1000, lat: +p.lat.toFixed(6), lng: +p.lng.toFixed(6), elevationM: round1(ground[i]), curvatureM: round2(bulge), sightlineM: round1(sight), clearanceM: round1(clearance) };
   });
   if (maxObs === -Infinity) maxObs = 0;
-  const fb = els.find((e) => e.fallback);
+  const fb = els[0].fallback ? els[0] : null;
   return {
     visible: maxObs <= 0,
     maxObstructionM: round1(maxObs),
@@ -594,7 +591,7 @@ export async function lineOfSight(observer, target, {
     refractionK, effectiveRadiusM: Math.round(Re),
     totalCurvatureDropM: round1(curvatureDropM(D, refractionK)),
     blockedAt,
-    source: fb ? 'offline-grid' : els[0].source,
+    source: els[0].source, zoom: els[0].zoom,
     ...(fb ? { fallback: true, liveError: fb.liveError } : {}),
     attribution: ATTRIBUTION,
     profile,
@@ -602,41 +599,35 @@ export async function lineOfSight(observer, target, {
 }
 
 // -------------------------------------------------------------- landmarks ---
-export function listLandmarks({ q = '', kind, country, limit = 200 } = {}) {
-  const needle = String(q).toLowerCase();
+export const LANDMARK_KINDS = ['peak', 'volcano', 'pass', 'canyon', 'city', 'lake', 'depression', 'ocean', 'landmark'];
+
+/** Bundled landmarks filtered by text (id, name or German name), kind and ISO country code. */
+export function listLandmarks({ q = '', kind, country, limit } = {}) {
+  if (kind !== undefined && kind !== null && kind !== '' && !LANDMARK_KINDS.includes(kind)) throw new RangeError(`kind must be one of ${LANDMARK_KINDS.join(', ')}`);
+  const needle = String(q ?? '').toLowerCase(), cc = country ? String(country).toUpperCase() : '';
   return loadSeed().landmarks
-    .filter((l) => (!kind || l.kind === kind) && (!country || l.country === String(country).toUpperCase())
-      && (!needle || l.id.includes(needle) || l.name.toLowerCase().includes(needle)))
-    .slice(0, Math.max(1, Math.min(500, toNumber(limit) || 200)));
+    .filter((l) => (!kind || l.kind === kind) && (!cc || l.country === cc)
+      && (!needle || l.id.includes(needle) || l.name.toLowerCase().includes(needle) || (l.nameDe ?? '').toLowerCase().includes(needle)))
+    .slice(0, countOf(limit, 'limit', 200, 500));
 }
 
 export function getLandmark(id) { return loadSeed().landmarks.find((l) => l.id === id) ?? null; }
 
-export function nearestLandmarks(lat, lng, { limit = 5 } = {}) {
+export function nearestLandmarks(lat, lng, { limit } = {}) {
   const p = validLatLng(lat, lng);
   return loadSeed().landmarks
     .map((l) => ({ ...l, distanceKm: Math.round(haversineM(p, l)) / 1000 }))
     .sort((a, b) => a.distanceKm - b.distanceKm)
-    .slice(0, Math.max(1, Math.min(100, toNumber(limit) || 5)));
+    .slice(0, countOf(limit, 'limit', 5, 100));
 }
 
-export const LANDMARK_KINDS = ['peak', 'volcano', 'pass', 'canyon', 'city', 'lake', 'depression', 'ocean', 'landmark'];
+/** Bundled example sightlines (observer, target, heights and labels). */
+export function listSightlineRoutes() { return loadSeed().routes ?? []; }
 
-let _worldLandmarks;
+/** @deprecated The landmarks and routes of `loadSeed()` under their former name. */
 export function loadWorldLandmarks() {
-  if (_worldLandmarks) return _worldLandmarks;
-  try {
-    const gz = readFileSync(join(DATA_DIR, 'landmarks-world.json.gz'));
-    _worldLandmarks = JSON.parse(zlib.gunzipSync(gz).toString('utf8'));
-    return _worldLandmarks;
-  } catch {
-    const s = loadSeed();
-    return { count: s.landmarks.length, landmarks: s.landmarks, routes: s.routes || [] };
-  }
-}
-
-export function listSightlineRoutes() {
-  return loadWorldLandmarks().routes || loadSeed().routes || [];
+  const s = loadSeed();
+  return { count: s.landmarks.length, landmarks: s.landmarks, routes: s.routes ?? [] };
 }
 
 export { TILE_SIZE };

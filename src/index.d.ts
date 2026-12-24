@@ -4,51 +4,65 @@ export type LatLngInput = [number, number] | { lat: number; lng: number } | { la
 export interface LatLng { lat: number; lng: number }
 
 export interface LiveOptions {
-  /** Decode live AWS Terrain Tiles (default false → bundled offline 1° grid). */
+  /** Decode live AWS Terrain Tiles (default false → bundled offline 1° grid, or a tile already in `cache`). */
   live?: boolean;
-  /** Tile zoom 0..15 for live lookups (default 12). */
-  zoom?: number;
+  /** Tile zoom 0..15 (default 12). A path that would touch more than MAX_TILES_PER_PATH tiles uses a coarser zoom. */
+  zoom?: number | null;
   /** Injectable fetch (tests, proxies). */
   fetchImpl?: typeof fetch;
   /** Tile/point cache (in-memory LRU, optionally persisted in node:sqlite). */
   cache?: TileCache;
 }
 
+/**
+ * Where the elevations came from: the bundled grid ('grid'), the grid because live tiles
+ * could not be loaded ('offline-grid', with `fallback` and `liveError`), freshly fetched
+ * tiles ('terrarium'), tiles already in the cache ('cache') or the caller ('given').
+ * A profile, slope or line of sight never mixes sources.
+ */
 export type ElevationSource = 'grid' | 'offline-grid' | 'terrarium' | 'cache' | 'given';
 
-export interface ElevationResult {
-  lat: number; lng: number;
-  /** Metres above mean sea level; negative below sea level / bathymetry. */
-  elevationM: number;
+/** Present on every result that could have used live tiles. */
+export interface SourceInfo {
   source: ElevationSource;
-  fallback?: boolean;
-  liveError?: string;
+  /** Tile zoom the elevations were read at; null for the grid and for given elevations. */
   zoom: number | null;
-  tile?: { z: number; x: number; y: number };
-  resolutionM: number;
+  /** True when live tiles were asked for but the grid had to answer. */
+  fallback?: boolean;
+  /** Short reason for the fallback, e.g. "Terrain tile 12/2048/2047: HTTP 503". */
+  liveError?: string;
   attribution: string;
 }
 
+export interface ElevationResult extends SourceInfo {
+  lat: number; lng: number;
+  /** Metres above mean sea level; negative below sea level / bathymetry. */
+  elevationM: number;
+  tile?: { z: number; x: number; y: number };
+  /** Ground size of one sample in metres. */
+  resolutionM: number;
+}
+
 export interface ProfileSample { lat: number; lng: number; distanceM: number; elevationM: number; gradePct: number }
-export interface ProfileResult {
+export interface ProfileResult extends SourceInfo {
   distanceM: number; distanceKm: number;
   gainM: number; lossM: number; minM: number; maxM: number; startM: number; endM: number;
   avgGradePct: number; maxGradePct: number;
-  source: ElevationSource; attribution: string;
   samples: ProfileSample[];
 }
 
-export interface SlopeResult {
+export interface SlopeResult extends SourceInfo {
   lat: number; lng: number; elevationM: number;
   slopeDeg: number; slopePct: number;
   /** Compass bearing the slope faces (direction of steepest descent); null when flat. */
   aspectDeg: number | null;
   aspectCardinal: string | null;
-  spacingM: number; source: ElevationSource; attribution: string;
+  /** Kernel spacing in metres: one tile pixel, one grid cell, or what the caller asked for. */
+  spacingM: number;
 }
 
 export interface LosSample { distanceKm: number; lat: number; lng: number; elevationM: number; curvatureM: number; sightlineM: number; clearanceM: number }
-export interface LosResult {
+export interface LosResult extends SourceInfo {
   visible: boolean;
   /** Highest terrain (+ curvature bulge) above the sightline; ≤ 0 means clear by that margin. */
   maxObstructionM: number;
@@ -59,7 +73,6 @@ export interface LosResult {
   target: LatLng & { groundM: number; eyeM: number };
   refractionK: number; effectiveRadiusM: number; totalCurvatureDropM: number;
   blockedAt: { distanceKm: number; lat: number; lng: number; elevationM: number } | null;
-  source: ElevationSource; attribution: string;
   profile: LosSample[];
 }
 
@@ -67,26 +80,41 @@ export interface LosOptions extends LiveOptions {
   observerHeightM?: number; targetHeightM?: number;
   /** Atmospheric refraction coefficient (default 0.13). */
   refractionK?: number;
-  /** Number of samples including both endpoints (default 48). */
+  /** Number of samples including both endpoints (default 48, at least 16, at most 1024). */
   samples?: number;
+  /** Ground elevation under the observer / target, replacing the sampled one. */
   observerElevationM?: number; targetElevationM?: number;
-  /** Pre-computed ground elevations, one per sample. */
+  /** Your own ground elevations, evenly spaced from observer to target (2..1024). Their count is the sample count. */
   elevations?: number[];
   /** Treat bathymetry as the 0 m sea surface (default true). */
   seaSurface?: boolean;
 }
 
+export type LandmarkKind = 'peak' | 'volcano' | 'pass' | 'canyon' | 'city' | 'lake' | 'depression' | 'ocean' | 'landmark';
+
 export interface Landmark {
-  id: string; name: string; country: string;
-  kind: 'peak' | 'volcano' | 'city' | 'lake' | 'depression' | 'ocean' | 'landmark';
+  id: string; name: string;
+  /** German name, where it differs from `name`. */
+  nameDe?: string;
+  /** ISO 3166-1 alpha-2. */
+  country: string;
+  kind: LandmarkKind;
   lat: number; lng: number;
   /** Published reference elevation. */
   elevationM: number;
-  /** Terrain Tiles sample at demZoom. */
+  /** What the Terrain Tiles say at this coordinate (zoom demZoom). Always measured, never copied from elevationM. */
   demElevationM: number; demZoom: number;
   /** Bundled offline grid sample. */
   gridElevationM: number;
   distanceKm?: number;
+}
+
+/** A bundled example sightline: observer (1) and target (2), their heights above ground, labels. */
+export interface SightlineRoute {
+  id: string; lat1: number; lon1: number; lat2: number; lon2: number;
+  obsH: number; tgtH: number; samples: number;
+  /** AF, AS, EU, NA, OC or SA. */
+  continent: string; en: string; de: string;
 }
 
 export interface Grid { file: string; encoding: 'terrarium'; width: number; height: number; resDeg: number; west: number; north: number; registration: 'cell-center'; sourceZoom: number; sha256: string; elevations: Float32Array }
@@ -106,15 +134,16 @@ export const MIN_LOS_SAMPLES: number;
 /** A finite number or decimal string as a number; anything else is NaN. */
 export function toNumber(v: unknown): number;
 export const ATTRIBUTION: string;
-export const LANDMARK_KINDS: string[];
+export const LANDMARK_KINDS: LandmarkKind[];
 export const PNG_SIGNATURE: Uint8Array;
 export const TERRARIUM_URL: string;
 export const TILE_SIZE: 256;
 export const MAX_ZOOM: 15;
 
-export function getElevation(lat: number, lng: number, options?: LiveOptions): Promise<ElevationResult>;
+/** Numbers may also be given as decimal strings; anything else throws a RangeError. */
+export function getElevation(lat: number | string, lng: number | string, options?: LiveOptions): Promise<ElevationResult>;
 export function elevationProfile(points: LatLngInput[], options?: LiveOptions & { samples?: number }): Promise<ProfileResult>;
-export function terrainSlope(lat: number, lng: number, options?: LiveOptions & { spacingM?: number }): Promise<SlopeResult>;
+export function terrainSlope(lat: number | string, lng: number | string, options?: LiveOptions & { spacingM?: number }): Promise<SlopeResult>;
 export function lineOfSight(observer: LatLngInput, target: LatLngInput, options?: LosOptions): Promise<LosResult>;
 
 export function hornSlope(z: number[], spacingM: number): { slopeDeg: number; slopePct: number; aspectDeg: number | null; dzdx: number; dzdy: number };
@@ -129,13 +158,17 @@ export function effectiveRadius(k?: number, R?: number): number;
 export function horizonDistanceM(h: number, k?: number): number;
 export function curvatureDropM(d: number, k?: number): number;
 
-export function loadSeed(): { version: number; generatedAt: string; sourceId: string; attribution: string; grid: Omit<Grid, 'elevations'>; landmarks: Landmark[] };
+export function loadSeed(): { version: number; generatedAt: string; sourceId: string; attribution: string; grid: Omit<Grid, 'elevations'>; landmarks: Landmark[]; routes: SightlineRoute[] };
 export function loadSources(): { version: number; sources: Array<Record<string, unknown>> };
 export function loadGrid(): Grid;
 export function gridElevation(lat: number, lng: number, grid?: Grid): number;
-export function listLandmarks(options?: { q?: string; kind?: string; country?: string; limit?: number }): Landmark[];
+/** `q` matches id, name and German name; an unknown `kind` or a `limit` that is not a number throws a RangeError. */
+export function listLandmarks(options?: { q?: string; kind?: LandmarkKind; country?: string; limit?: number }): Landmark[];
 export function getLandmark(id: string): Landmark | null;
-export function nearestLandmarks(lat: number, lng: number, options?: { limit?: number }): Landmark[];
+export function nearestLandmarks(lat: number, lng: number, options?: { limit?: number }): Array<Landmark & { distanceKm: number }>;
+export function listSightlineRoutes(): SightlineRoute[];
+/** @deprecated Use loadSeed(). */
+export function loadWorldLandmarks(): { count: number; landmarks: Landmark[]; routes: SightlineRoute[] };
 
 export class TileCache {
   constructor(options?: { path?: string | null; maxMemoryTiles?: number; maxDiskTiles?: number; maxDiskPoints?: number });
@@ -151,11 +184,11 @@ export function fetchTile(z: number, x: number, y: number, options?: { fetchImpl
 
 // PNG / Terrarium codec (also available from "@shadojus/open-elevation-terrain/terrarium")
 export function crc32(buf: Uint8Array, crc?: number): number;
-export function decodePng(input: Uint8Array | ArrayBuffer, options?: { checkCrc?: boolean }): DecodedPng;
+export function decodePng(input: Uint8Array | ArrayBuffer, options?: { checkCrc?: boolean; maxPixels?: number }): DecodedPng;
 export function encodePng(image: { width: number; height: number; channels?: 1 | 2 | 3 | 4; data: Uint8Array }, options?: { filter?: 0 | 1 | 2 | 3 | 4 | 'auto' | 'cycle'; level?: number }): Buffer;
 export function terrariumToMeters(r: number, g: number, b: number): number;
 export function metersToTerrarium(m: number): [number, number, number];
-export function decodeTerrarium(png: Uint8Array): TerrariumTile;
+export function decodeTerrarium(png: Uint8Array, options?: { checkCrc?: boolean; maxPixels?: number }): TerrariumTile;
 export function encodeTerrarium(width: number, height: number, elevations: ArrayLike<number>, options?: { filter?: 0 | 1 | 2 | 3 | 4 | 'auto' | 'cycle'; level?: number }): Buffer;
 export function lngLatToPixel(lat: number, lng: number, z: number): { x: number; y: number };
 export function tileFor(lat: number, lng: number, z: number): { z: number; x: number; y: number; px: number; py: number };

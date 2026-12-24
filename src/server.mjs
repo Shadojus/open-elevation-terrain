@@ -3,7 +3,7 @@ import http from 'node:http';
 import { createHash } from 'node:crypto';
 import {
   VERSION, getElevation, elevationProfile, terrainSlope, lineOfSight, listLandmarks, getLandmark,
-  nearestLandmarks, loadSources, loadSeed, toNumber, LANDMARK_KINDS, TileCache, MAX_ZOOM, DEFAULT_ZOOM,
+  nearestLandmarks, listSightlineRoutes, loadSources, loadSeed, toNumber, LANDMARK_KINDS, TileCache, MAX_ZOOM, DEFAULT_ZOOM,
 } from './index.mjs';
 
 export { VERSION };
@@ -43,11 +43,13 @@ export function openApi() {
   const ok = (description, ref) => ({
     200: { description, content: { 'application/json': { schema: ref ? { $ref: `#/components/schemas/${ref}` } : { type: 'object' } } } },
     400: { description: 'Invalid parameters', content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } } },
-    429: { description: 'Rate limit exceeded' },
+    429: { description: 'Rate limit exceeded (see Retry-After)', content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } } },
   });
   const lat = (n = 'lat') => q(n, { type: 'number', minimum: -90, maximum: 90 }, 'Latitude (WGS84 degrees)', true);
   const lng = (n = 'lng') => q(n, { type: 'number', minimum: -180, maximum: 180 }, 'Longitude (WGS84 degrees); `lon` is accepted too', true);
-  const live = q('live', { type: 'boolean', default: false }, 'Decode live AWS Terrain Tiles (Terrarium PNG) instead of the bundled 1° grid');
+  const live = q('live', { type: 'boolean', default: false }, 'Decode live AWS Terrain Tiles (Terrarium PNG) instead of the bundled 1° grid. If a tile cannot be loaded the answer comes from the grid and carries fallback: true');
+  const src = { source: { type: 'string', enum: ['grid', 'offline-grid', 'terrarium', 'cache'] }, zoom: { type: ['integer', 'null'], description: 'Tile zoom the answer was read at; null for the grid' }, fallback: { type: 'boolean' }, liveError: { type: 'string' }, attribution: { type: 'string' } };
+  const point = { type: 'object', properties: { lat: { type: 'number' }, lng: { type: 'number' }, groundM: { type: 'number' }, eyeM: { type: 'number' } } };
   const zoom = q('zoom', { type: 'integer', minimum: 0, maximum: MAX_ZOOM, default: DEFAULT_ZOOM }, 'Tile zoom for live lookups; paths that would touch more than 48 tiles use a coarser zoom');
   return {
     openapi: '3.1.0',
@@ -82,18 +84,22 @@ export function openApi() {
         get: {
           summary: 'Reference landmarks (published elevation vs DEM samples); filter or find nearest',
           parameters: [q('q', { type: 'string' }), q('kind', { type: 'string', enum: LANDMARK_KINDS }), q('country', { type: 'string' }), q('lat', { type: 'number' }, 'With lng: nearest-first'), q('lng', { type: 'number' }), q('limit', { type: 'integer', minimum: 1, maximum: 500, default: 200 })],
-          responses: ok('Landmarks'),
+          responses: ok('Landmarks', 'Landmarks'),
         },
       },
-      '/v1/landmarks/{id}': { get: { summary: 'One landmark', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: { ...ok('Landmark'), 404: { description: 'Not found' } } } },
+      '/v1/landmarks/{id}': { get: { summary: 'One landmark', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', pattern: '^[a-z0-9-]{1,64}$' } }], responses: { ...ok('Landmark', 'Landmark'), 404: { description: 'Not found', content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } } } } } },
+      '/v1/routes': { get: { summary: 'Example sightlines (observer, target, heights, labels) to try with /v1/los', responses: ok('Routes', 'Routes') } },
     },
     components: {
       schemas: {
         Error: { type: 'object', properties: { error: { type: 'string' } }, required: ['error'] },
-        Elevation: { type: 'object', properties: { lat: { type: 'number' }, lng: { type: 'number' }, elevationM: { type: 'number' }, source: { type: 'string', enum: ['grid', 'offline-grid', 'terrarium', 'cache'] }, fallback: { type: 'boolean' }, liveError: { type: 'string' }, zoom: { type: ['integer', 'null'] }, resolutionM: { type: 'number' }, attribution: { type: 'string' } }, required: ['lat', 'lng', 'elevationM', 'source'] },
-        Profile: { type: 'object', properties: { distanceM: { type: 'number' }, gainM: { type: 'number' }, lossM: { type: 'number' }, minM: { type: 'number' }, maxM: { type: 'number' }, avgGradePct: { type: 'number' }, maxGradePct: { type: 'number' }, samples: { type: 'array', items: { type: 'object' } } }, required: ['distanceM', 'gainM', 'lossM', 'minM', 'maxM', 'samples'] },
-        Slope: { type: 'object', properties: { slopeDeg: { type: 'number' }, slopePct: { type: 'number' }, aspectDeg: { type: ['number', 'null'] }, aspectCardinal: { type: ['string', 'null'] }, spacingM: { type: 'number' } }, required: ['slopeDeg', 'aspectDeg'] },
-        LineOfSight: { type: 'object', properties: { visible: { type: 'boolean' }, maxObstructionM: { type: 'number' }, horizonKm: { type: 'number' }, distanceKm: { type: 'number' }, refractionK: { type: 'number' }, profile: { type: 'array', items: { type: 'object' } } }, required: ['visible', 'maxObstructionM', 'horizonKm', 'profile'] },
+        Elevation: { type: 'object', properties: { lat: { type: 'number' }, lng: { type: 'number' }, elevationM: { type: 'number', description: 'Metres above mean sea level; negative below' }, ...src, tile: { type: 'object' }, resolutionM: { type: 'number' } }, required: ['lat', 'lng', 'elevationM', 'source'] },
+        Profile: { type: 'object', properties: { distanceM: { type: 'number' }, distanceKm: { type: 'number' }, gainM: { type: 'number' }, lossM: { type: 'number' }, minM: { type: 'number' }, maxM: { type: 'number' }, startM: { type: 'number' }, endM: { type: 'number' }, avgGradePct: { type: 'number' }, maxGradePct: { type: 'number' }, ...src, samples: { type: 'array', items: { type: 'object', properties: { lat: { type: 'number' }, lng: { type: 'number' }, distanceM: { type: 'number' }, elevationM: { type: 'number' }, gradePct: { type: 'number' } } } } }, required: ['distanceM', 'gainM', 'lossM', 'minM', 'maxM', 'source', 'samples'] },
+        Slope: { type: 'object', properties: { lat: { type: 'number' }, lng: { type: 'number' }, elevationM: { type: 'number' }, slopeDeg: { type: 'number' }, slopePct: { type: 'number' }, aspectDeg: { type: ['number', 'null'], description: 'Compass bearing the slope faces; null on flat ground' }, aspectCardinal: { type: ['string', 'null'] }, spacingM: { type: 'number' }, ...src }, required: ['slopeDeg', 'aspectDeg', 'source'] },
+        LineOfSight: { type: 'object', properties: { visible: { type: 'boolean' }, maxObstructionM: { type: 'number', description: 'Highest terrain above the sightline; zero or negative means clear by that margin' }, horizonKm: { type: 'number' }, distanceKm: { type: 'number' }, observer: point, target: point, refractionK: { type: 'number' }, effectiveRadiusM: { type: 'number' }, totalCurvatureDropM: { type: 'number' }, blockedAt: { type: ['object', 'null'] }, ...src, profile: { type: 'array', items: { type: 'object', properties: { distanceKm: { type: 'number' }, lat: { type: 'number' }, lng: { type: 'number' }, elevationM: { type: 'number' }, curvatureM: { type: 'number' }, sightlineM: { type: 'number' }, clearanceM: { type: 'number' } } } } }, required: ['visible', 'maxObstructionM', 'horizonKm', 'source', 'profile'] },
+        Landmark: { type: 'object', properties: { id: { type: 'string' }, name: { type: 'string' }, nameDe: { type: 'string' }, country: { type: 'string', description: 'ISO 3166-1 alpha-2' }, kind: { type: 'string', enum: LANDMARK_KINDS }, lat: { type: 'number' }, lng: { type: 'number' }, elevationM: { type: 'number', description: 'Published reference elevation' }, demElevationM: { type: 'number', description: 'Terrain Tiles sample at demZoom' }, demZoom: { type: 'integer' }, gridElevationM: { type: 'number', description: 'Bundled 1° grid sample' }, distanceKm: { type: 'number' } }, required: ['id', 'name', 'country', 'kind', 'lat', 'lng', 'elevationM', 'demElevationM', 'gridElevationM'] },
+        Landmarks: { type: 'object', properties: { count: { type: 'integer' }, landmarks: { type: 'array', items: { $ref: '#/components/schemas/Landmark' } } }, required: ['count', 'landmarks'] },
+        Routes: { type: 'object', properties: { count: { type: 'integer' }, routes: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, lat1: { type: 'number' }, lon1: { type: 'number' }, lat2: { type: 'number' }, lon2: { type: 'number' }, obsH: { type: 'number' }, tgtH: { type: 'number' }, samples: { type: 'integer' }, continent: { type: 'string' }, en: { type: 'string' }, de: { type: 'string' } } } } }, required: ['count', 'routes'] },
       },
     },
   };
@@ -112,7 +118,12 @@ function coord(sp, latKey, lngKeys) {
   return { lat, lng };
 }
 
-export function createServer({ limiter = new RateLimiter(), fetchImpl, cache = new TileCache(), allowLive = true } = {}) {
+/**
+ * `clientAddress(req)` names the client for the rate limit. The default is the socket
+ * address, which behind a reverse proxy is the proxy itself: pass a function that reads
+ * the address your own proxy sets (and only that one) when you run behind one.
+ */
+export function createServer({ limiter = new RateLimiter(), fetchImpl, cache = new TileCache(), allowLive = true, clientAddress = (req) => req.socket.remoteAddress } = {}) {
   const sources = loadSources();
   const json = (req, res, status, body, extra = {}) => {
     const payload = JSON.stringify(body);
@@ -120,6 +131,7 @@ export function createServer({ limiter = new RateLimiter(), fetchImpl, cache = n
     const headers = {
       'Content-Type': 'application/json; charset=utf-8',
       'Access-Control-Allow-Origin': '*',
+      'Access-Control-Expose-Headers': 'ETag, Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining',
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'public, max-age=300',
       ETag: etag, ...extra,
@@ -144,7 +156,7 @@ export function createServer({ limiter = new RateLimiter(), fetchImpl, cache = n
       const p = url.pathname.slice(0, end);
       const sp = url.searchParams;
       const live = allowLive && bool(sp.get('live'));
-      const rl = limiter.take(req.socket.remoteAddress, live ? 5 : 1);
+      const rl = limiter.take(clientAddress(req), live ? 5 : 1);
       res.setHeader('X-RateLimit-Limit', String(limiter.max));
       res.setHeader('X-RateLimit-Remaining', String(rl.remaining));
       if (!rl.ok) { res.setHeader('Retry-After', String(Math.ceil(rl.resetMs / 1000))); return err(req, res, 429, 'rate limit exceeded'); }
@@ -192,11 +204,12 @@ export function createServer({ limiter = new RateLimiter(), fetchImpl, cache = n
         const items = listLandmarks({ q: sp.get('q') ?? '', kind, country: sp.get('country'), limit });
         return json(req, res, 200, { count: items.length, landmarks: items });
       }
+      if (p === '/v1/routes') { const routes = listSightlineRoutes(); return json(req, res, 200, { count: routes.length, routes }); }
       const m = p.match(/^\/v1\/landmarks\/([a-z0-9-]{1,64})$/);
       if (m) { const l = getLandmark(m[1]); return l ? json(req, res, 200, l) : err(req, res, 404, 'landmark not found'); }
       return err(req, res, 404, 'not found');
     } catch (e) {
-      if (e instanceof BadRequest || e instanceof RangeError || e instanceof TypeError) return err(req, res, 400, e.message);
+      if (e instanceof BadRequest || e instanceof RangeError) return err(req, res, 400, e.message);
       if (/Terrain tile|fetch|abort|timeout/i.test(String(e?.message ?? e?.name))) return err(req, res, 502, 'upstream terrain tile unavailable');
       return err(req, res, 500, 'internal error');
     }

@@ -1,0 +1,16 @@
+Open Elevation Terrain
+Copyright (c) 2026 Shadojus & Open Elevation Terrain Contributors
+
+The code in this repository is released under the MIT License (see LICENSE).
+
+The data in data/, docs/data/ and python/shadojus_elevation_terrain/data/ is derived from
+third-party open data and stays subject to the licences and attribution terms of its sources:
+
+- Elevations (dem.png, the measured elevations in seed.json, live tiles):
+  Terrain Tiles, Mapzen / AWS Open Data. Contains SRTM (NASA/USGS/NGA), GMTED2010 (USGS/NGA),
+  ETOPO1 (NOAA NCEI) and further public elevation datasets, per the Tilezen joerd attribution
+  list: https://github.com/tilezen/joerd/blob/master/docs/attribution.md
+- Names and coordinates of part of the landmarks (data/landmarks-extra.json):
+  Wikidata (CC0 1.0) and GeoNames (CC BY 4.0, https://www.geonames.org/).
+
+The machine-readable list with URLs and licences is data/SOURCES.json.

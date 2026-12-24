@@ -1,16 +1,21 @@
 {
-  "version": 1,
+  "version": 2,
   "sources": [
     {
       "id": "aws-terrain-tiles",
       "name": "Terrain Tiles on AWS (Mapzen Terrarium encoding)",
       "url": "https://registry.opendata.aws/terrain-tiles/",
       "endpoint": "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png",
-      "allowedHosts": ["s3.amazonaws.com"],
+      "allowedHosts": [
+        "s3.amazonaws.com"
+      ],
       "allowedPathPrefix": "/elevation-tiles-prod/terrarium/",
       "format": "PNG 256x256 RGB, elevation_m = (R*256 + G + B/256) - 32768",
       "projection": "EPSG:3857 (Web Mercator, slippy-map z/x/y)",
-      "zoomRange": [0, 15],
+      "zoomRange": [
+        0,
+        15
+      ],
       "license": "Mixed open licences; attribution required (see https://github.com/tilezen/joerd/blob/master/docs/attribution.md)",
       "attribution": "Terrain Tiles: Mapzen / AWS Open Data. Contains SRTM (NASA/USGS), GMTED2010 (USGS/NGA), ETOPO1 (NOAA NCEI), NED/3DEP (USGS), ETOPO/GEBCO bathymetry, EU-DEM (Copernicus), Canada CDEM, Mexico INEGI, Australia DEM (Geoscience Australia), Norway Kartverket, UK LiDAR (Environment Agency) — per the Tilezen joerd attribution list.",
       "auth": "none"
@@ -43,8 +48,24 @@
       "id": "landmark-reference",
       "name": "Published landmark elevations",
       "license": "Facts (not copyrightable); compiled for this project under MIT",
-      "attribution": "Summit / surface / depth figures as commonly published by national mapping agencies; values are reference figures, not survey-grade",
-      "role": "elevationM field of data/seed.json landmarks"
+      "attribution": "Summit, surface and depth figures as commonly published by national mapping agencies; reference figures, not survey-grade",
+      "role": "elevationM of the landmarks in data/seed.json"
+    },
+    {
+      "id": "wikidata",
+      "name": "Wikidata",
+      "url": "https://www.wikidata.org/",
+      "license": "CC0 1.0 (public domain dedication)",
+      "attribution": "Wikidata contributors",
+      "role": "Names, countries and coordinates of the landmarks in data/landmarks-extra.json"
+    },
+    {
+      "id": "geonames",
+      "name": "GeoNames",
+      "url": "https://www.geonames.org/",
+      "license": "CC BY 4.0",
+      "attribution": "GeoNames (geonames.org), CC BY 4.0",
+      "role": "Names and coordinates of part of the landmarks in data/landmarks-extra.json"
     }
   ]
 }

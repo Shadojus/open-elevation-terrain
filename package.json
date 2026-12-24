@@ -1,8 +1,17 @@
 {
   "name": "@shadojus/open-elevation-terrain",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Zero-dependency global elevation, elevation profiles, terrain slope/aspect and Earth-curvature + refraction aware line of sight. Pure-Node Terrarium PNG decoder for AWS Terrain Tiles, offline 1° grid, node:sqlite tile cache, REST, CLI and MCP.",
   "license": "MIT",
+  "author": "Shadojus",
+  "homepage": "https://github.com/Shadojus/open-elevation-terrain#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Shadojus/open-elevation-terrain.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Shadojus/open-elevation-terrain/issues"
+  },
   "type": "module",
   "engines": {
     "node": ">=22.5.0"
@@ -15,9 +24,19 @@
       "types": "./src/index.d.ts",
       "import": "./src/index.mjs"
     },
-    "./terrarium": "./src/terrarium.mjs",
-    "./server": "./src/server.mjs",
-    "./mcp": "./src/mcp.mjs"
+    "./terrarium": {
+      "types": "./src/terrarium.d.ts",
+      "import": "./src/terrarium.mjs"
+    },
+    "./server": {
+      "types": "./src/server.d.ts",
+      "import": "./src/server.mjs"
+    },
+    "./mcp": {
+      "types": "./src/mcp.d.ts",
+      "import": "./src/mcp.mjs"
+    },
+    "./package.json": "./package.json"
   },
   "types": "./src/index.d.ts",
   "files": [
@@ -25,13 +44,17 @@
     "data/",
     "tools/",
     "README.md",
+    "CHANGELOG.md",
+    "NOTICE",
     "LICENSE"
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
+    "test:python": "python -m unittest discover -s python/tests",
     "start": "node ./src/cli.mjs serve",
     "mcp": "node ./src/cli.mjs --mcp",
     "build:data": "node ./tools/build-data.mjs",
+    "build:landmarks": "node ./tools/build-data.mjs --landmarks",
     "check:data": "node ./tools/build-data.mjs --check"
   },
   "keywords": [

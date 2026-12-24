@@ -1,12 +1,17 @@
 #!/usr/bin/env node
 // Rebuilds the offline data bundle from AWS Open Data Terrain Tiles (Terrarium):
 //   data/dem.png    global equirectangular grid, itself Terrarium-encoded (decoded by src/terrarium.mjs)
-//   data/seed.json  grid metadata + ~100 reference landmarks (published elevation + DEM samples)
+//   data/seed.json  grid metadata, reference landmarks (published elevation + DEM samples) and sightline routes
 // and mirrors them into docs/ and python/ so every surface reads identical bytes.
 //
-//   node tools/build-data.mjs [--res 0.5] [--grid-zoom 3] [--landmark-zoom 12] [--check]
+// Landmarks come from the LANDMARKS table below (hand-picked) and data/landmarks-extra.json
+// (national and regional high points, passes, canyons, lakes and depressions); routes from data/routes.json.
+// Every landmark is sampled from the tiles here, so demElevationM is always a measured value.
 //
-// --check verifies the mirrors match data/ without touching the network.
+//   node tools/build-data.mjs [--res 1] [--grid-zoom 3] [--landmark-zoom 12]   rebuild everything
+//   node tools/build-data.mjs --landmarks                                      keep dem.png, re-sample the landmarks
+//   node tools/build-data.mjs --sync                                           copy data/ into the mirrors
+//   node tools/build-data.mjs --check                                          verify the mirrors (no network)
 import { readFileSync, writeFileSync, mkdirSync, existsSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
@@ -17,6 +22,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i > 0 ? process.argv[i + 1] : d; };
 const MIRRORS = [join(ROOT, 'docs', 'data'), join(ROOT, 'python', 'shadojus_elevation_terrain', 'data')];
 const FILES = ['seed.json', 'dem.png', 'SOURCES.json'];
+export const KINDS = ['peak', 'volcano', 'pass', 'canyon', 'city', 'lake', 'depression', 'ocean', 'landmark'];
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 
 // id, name, country (ISO-3166 alpha-2), kind, lat, lng, published elevation (m; surface for lakes, depth for deeps)
@@ -34,7 +40,7 @@ export const LANDMARKS = [
   ['aconcagua', 'Aconcagua', 'AR', 'peak', -32.6531, -70.0109, 6961],
   ['ojos-del-salado', 'Ojos del Salado', 'AR', 'volcano', -27.1092, -68.5414, 6893],
   ['huascaran', 'Huascarán Sur', 'PE', 'peak', -9.1217, -77.6044, 6768],
-  ['illimani', 'Illimani', 'BO', 'peak', -16.6438, -67.7914, 6438],
+  ['illimani', 'Illimani', 'BO', 'peak', -16.6541, -67.7848, 6438],
   ['chimborazo', 'Chimborazo', 'EC', 'volcano', -1.4692, -78.8175, 6263],
   ['cotopaxi', 'Cotopaxi', 'EC', 'volcano', -0.6806, -78.4378, 5897],
   ['denali', 'Denali', 'US', 'peak', 63.0692, -151.0063, 6190],
@@ -77,13 +83,13 @@ export const LANDMARKS = [
   ['sinai', 'Mount Sinai', 'EG', 'peak', 28.5392, 33.9750, 2285],
   ['kosciuszko', 'Mount Kosciuszko', 'AU', 'peak', -36.4561, 148.2635, 2228],
   ['hvannadalshnukur', 'Hvannadalshnúkur', 'IS', 'volcano', 64.0147, -16.6750, 2110],
-  ['kebnekaise', 'Kebnekaise', 'SE', 'peak', 67.9035, 18.5454, 2097],
+  ['kebnekaise', 'Kebnekaise', 'SE', 'peak', 67.9046, 18.5284, 2097],
   ['mitchell', 'Mount Mitchell', 'US', 'peak', 35.7650, -82.2653, 2037],
   ['washington', 'Mount Washington', 'US', 'peak', 44.2705, -71.3033, 1917],
   ['schneekoppe', 'Sněžka / Schneekoppe', 'CZ', 'peak', 50.7359, 15.7397, 1603],
   ['feldberg', 'Feldberg (Black Forest)', 'DE', 'peak', 47.8739, 8.0044, 1493],
   ['ben-nevis', 'Ben Nevis', 'GB', 'peak', 56.7969, -5.0036, 1345],
-  ['vesuvius', 'Mount Vesuvius', 'IT', 'volcano', 40.8217, 14.4258, 1281],
+  ['vesuvius', 'Mount Vesuvius', 'IT', 'volcano', 40.8223, 14.4293, 1281],
   ['brocken', 'Brocken', 'DE', 'peak', 51.7991, 10.6156, 1141],
   ['snowdon', 'Snowdon / Yr Wyddfa', 'GB', 'peak', 53.0685, -4.0762, 1085],
   ['table-mountain', 'Table Mountain', 'ZA', 'peak', -33.9628, 18.4098, 1085],
@@ -131,17 +137,49 @@ export const LANDMARKS = [
   ['amsterdam', 'Amsterdam', 'NL', 'city', 52.3702, 4.8952, 0],
 ];
 
+/** Hand-picked table plus data/landmarks-extra.json, checked for shape and unique ids. */
+export function landmarkSources() {
+  const extra = JSON.parse(readFileSync(join(ROOT, 'data', 'landmarks-extra.json'), 'utf8'));
+  const all = [...LANDMARKS.map(([id, name, country, kind, lat, lng, elevationM]) => ({ id, name, country, kind, lat, lng, elevationM })), ...extra];
+  const seen = new Set();
+  for (const l of all) {
+    const ok = /^[a-z0-9-]{1,64}$/.test(l.id) && !seen.has(l.id) && typeof l.name === 'string' && l.name && /^[A-Z]{2}$/.test(l.country) && KINDS.includes(l.kind)
+      && Math.abs(l.lat) <= 90 && Math.abs(l.lng) <= 180 && Number.isFinite(l.elevationM) && (l.nameDe === undefined || (typeof l.nameDe === 'string' && l.nameDe));
+    if (!ok) throw new Error(`bad or duplicate landmark: ${JSON.stringify(l)}`);
+    seen.add(l.id);
+  }
+  return all;
+}
+
+export function routeSources() {
+  const routes = JSON.parse(readFileSync(join(ROOT, 'data', 'routes.json'), 'utf8'));
+  const seen = new Set();
+  for (const r of routes) {
+    const ok = /^[a-z0-9-]{1,64}$/.test(r.id) && !seen.has(r.id) && [r.lat1, r.lat2].every((v) => Math.abs(v) <= 90) && [r.lon1, r.lon2].every((v) => Math.abs(v) <= 180)
+      && [r.obsH, r.tgtH].every((v) => v >= 0 && v <= 100_000) && typeof r.en === 'string' && typeof r.de === 'string';
+    if (!ok) throw new Error(`bad or duplicate route: ${JSON.stringify(r)}`);
+    seen.add(r.id);
+  }
+  return routes;
+}
+
 function sync({ check = false } = {}) {
   let drift = 0;
-  for (const dir of MIRRORS) {
-    if (!existsSync(dirname(dir))) continue;
-    for (const f of FILES) {
-      const src = readFileSync(join(ROOT, 'data', f));
-      const dst = join(dir, f);
-      const same = existsSync(dst) && sha(readFileSync(dst)) === sha(src);
-      if (same) continue;
-      if (check) { console.error(`drift: ${dst}`); drift++; } else { mkdirSync(dir, { recursive: true }); writeFileSync(dst, src); console.log(`mirrored ${dst}`); }
-    }
+  const pairs = [];
+  for (const dir of MIRRORS) for (const f of FILES) pairs.push([join(ROOT, 'data', f), join(dir, f)]);
+  pairs.push([join(ROOT, 'LICENSE'), join(ROOT, 'python', 'LICENSE')]); // the Python package ships its own copy
+  for (const [from, dst] of pairs) {
+    const src = readFileSync(from);
+    if (existsSync(dst) && sha(readFileSync(dst)) === sha(src)) continue;
+    if (check) { console.error(`drift: ${dst}`); drift++; } else { mkdirSync(dirname(dst), { recursive: true }); writeFileSync(dst, src); console.log(`mirrored ${dst}`); }
+  }
+  if (check) {
+    // seed.json must hold exactly the landmarks and routes of the source lists
+    const seed = JSON.parse(readFileSync(join(ROOT, 'data', 'seed.json'), 'utf8'));
+    const want = landmarkSources(), key = (l) => [l.id, l.name, l.nameDe, l.country, l.kind, l.lat, l.lng, l.elevationM].join('|');
+    if (seed.landmarks.length !== want.length || seed.landmarks.some((l, i) => key(l) !== key(want[i]) || !Number.isFinite(l.demElevationM) || !Number.isFinite(l.gridElevationM))) { console.error('drift: data/seed.json landmarks differ from the source lists (run --landmarks)'); drift++; }
+    if (JSON.stringify(seed.routes) !== JSON.stringify(routeSources())) { console.error('drift: data/seed.json routes differ from data/routes.json (run --landmarks)'); drift++; }
+    if (seed.grid.sha256 !== sha(readFileSync(join(ROOT, 'data', seed.grid.file)))) { console.error('drift: data/dem.png does not match the sha256 in seed.json'); drift++; }
   }
   return drift;
 }
@@ -149,7 +187,7 @@ function sync({ check = false } = {}) {
 async function fetchTile(z, x, y, tries = 3) {
   for (let i = 1; ; i++) {
     try {
-      const r = await fetch(tileUrl(z, x, y), { signal: AbortSignal.timeout(20_000), headers: { 'User-Agent': 'open-elevation-terrain/1.0 build-data' } });
+      const r = await fetch(tileUrl(z, x, y), { signal: AbortSignal.timeout(20_000), headers: { 'User-Agent': 'open-elevation-terrain build-data' } });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return decodeTerrarium(Buffer.from(await r.arrayBuffer()));
     } catch (e) { if (i >= tries) throw new Error(`tile ${z}/${x}/${y}: ${e.message}`); }
@@ -176,23 +214,30 @@ function sampler(tiles, z) {
   };
 }
 
-async function build() {
-  const res = Number(arg('res', '0.5'));
-  const gz = Number(arg('grid-zoom', '3'));
+async function build({ landmarksOnly = false } = {}) {
   const lz = Number(arg('landmark-zoom', '12'));
-  const W = Math.round(360 / res), H = Math.round(180 / res);
-
-  const n = 2 ** gz; const coords = [];
-  for (let x = 0; x < n; x++) for (let y = 0; y < n; y++) coords.push([x, y]);
-  console.log(`fetching ${coords.length} z${gz} tiles…`);
-  const tiles = new Map();
-  await pool(coords, 8, async ([x, y]) => tiles.set(`${x}/${y}`, await fetchTile(gz, x, y)));
-  const sample = sampler(tiles, gz);
-  const grid = new Float32Array(W * H);
-  for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) grid[j * W + i] = Math.round(sample(90 - (j + 0.5) * res, -180 + (i + 0.5) * res));
-  const png = encodeTerrarium(W, H, grid);
-  writeFileSync(join(ROOT, 'data', 'dem.png'), png);
-  console.log(`dem.png ${W}x${H} @ ${res}° = ${png.length} bytes`);
+  let W, H, res, grid, gridMeta;
+  if (landmarksOnly) {
+    gridMeta = JSON.parse(readFileSync(join(ROOT, 'data', 'seed.json'), 'utf8')).grid;
+    ({ width: W, height: H, resDeg: res } = gridMeta);
+    grid = decodeTerrarium(readFileSync(join(ROOT, 'data', gridMeta.file))).elevations;
+  } else {
+    res = Number(arg('res', '1'));
+    const gz = Number(arg('grid-zoom', '3'));
+    W = Math.round(360 / res); H = Math.round(180 / res);
+    const n = 2 ** gz; const coords = [];
+    for (let x = 0; x < n; x++) for (let y = 0; y < n; y++) coords.push([x, y]);
+    console.log(`fetching ${coords.length} z${gz} tiles…`);
+    const tiles = new Map();
+    await pool(coords, 8, async ([x, y]) => tiles.set(`${x}/${y}`, await fetchTile(gz, x, y)));
+    const sample = sampler(tiles, gz);
+    grid = new Float32Array(W * H);
+    for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) grid[j * W + i] = Math.round(sample(90 - (j + 0.5) * res, -180 + (i + 0.5) * res));
+    const png = encodeTerrarium(W, H, grid);
+    writeFileSync(join(ROOT, 'data', 'dem.png'), png);
+    console.log(`dem.png ${W}x${H} @ ${res}° = ${png.length} bytes`);
+    gridMeta = { file: 'dem.png', encoding: 'terrarium', width: W, height: H, resDeg: res, west: -180, north: 90, registration: 'cell-center', sourceZoom: gz, sha256: sha(png) };
+  }
 
   const gridSample = (lat, lng) => {
     const fx = (lng + 180) / res - 0.5, fy = (90 - lat) / res - 0.5;
@@ -201,25 +246,29 @@ async function build() {
     return (g(x0, y0) * (1 - tx) + g(x0 + 1, y0) * tx) * (1 - ty) + (g(x0, y0 + 1) * (1 - tx) + g(x0 + 1, y0 + 1) * tx) * ty;
   };
 
-  console.log(`sampling ${LANDMARKS.length} landmarks at z${lz}…`);
-  const landmarks = await pool(LANDMARKS, 8, async ([id, name, country, kind, lat, lng, elevationM]) => {
-    const { x, y } = lngLatToPixel(lat, lng, lz);
-    const tx = Math.floor(x / TILE_SIZE), ty = Math.floor(y / TILE_SIZE);
-    const t = await fetchTile(lz, tx, ty);
+  const sources = landmarkSources();
+  console.log(`sampling ${sources.length} landmarks at z${lz}…`);
+  const tileJobs = new Map(); // landmarks that share a tile download it once
+  const landmarks = await pool(sources, 8, async (l) => {
+    const { x, y } = lngLatToPixel(l.lat, l.lng, lz);
+    const tx = Math.floor(x / TILE_SIZE), ty = Math.floor(y / TILE_SIZE), key = `${tx}/${ty}`;
+    if (!tileJobs.has(key)) tileJobs.set(key, fetchTile(lz, tx, ty));
+    const t = await tileJobs.get(key);
     const px = Math.min(255, Math.floor(x % TILE_SIZE)), py = Math.min(255, Math.floor(y % TILE_SIZE));
-    return { id, name, country, kind, lat, lng, elevationM, demElevationM: Math.round(t.elevations[py * TILE_SIZE + px]), demZoom: lz, gridElevationM: Math.round(gridSample(lat, lng)) };
+    return { ...l, demElevationM: Math.round(t.elevations[py * TILE_SIZE + px]), demZoom: lz, gridElevationM: Math.round(gridSample(l.lat, l.lng)) };
   });
 
   const seed = {
-    version: 1,
+    version: 2,
     generatedAt: new Date().toISOString().slice(0, 10),
     sourceId: 'aws-terrain-tiles',
     attribution: 'Terrain Tiles: Mapzen / AWS Open Data — SRTM, GMTED2010, ETOPO1 and other sources (see data/SOURCES.json)',
-    grid: { file: 'dem.png', encoding: 'terrarium', width: W, height: H, resDeg: res, west: -180, north: 90, registration: 'cell-center', sourceZoom: gz, sha256: sha(png) },
+    grid: gridMeta,
     landmarks,
+    routes: routeSources(),
   };
   writeFileSync(join(ROOT, 'data', 'seed.json'), JSON.stringify(seed, null, 1) + '\n');
-  console.log(`seed.json: ${landmarks.length} landmarks`);
+  console.log(`seed.json: ${landmarks.length} landmarks, ${seed.routes.length} routes`);
   sync();
 }
 
@@ -228,5 +277,5 @@ export { sync, build };
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   if (process.argv.includes('--check')) process.exit(sync({ check: true }) ? 1 : 0);
   else if (process.argv.includes('--sync')) sync();
-  else await build();
+  else await build({ landmarksOnly: process.argv.includes('--landmarks') });
 }

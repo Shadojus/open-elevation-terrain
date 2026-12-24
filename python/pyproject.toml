@@ -1,27 +1,35 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "shadojus-elevation-terrain"
-version = "1.0.0"
-description = "Zero-dependency elevation, profiles, slope and line of sight with offline global DEM and Terrarium support."
+version = "1.1.0"
+description = "Zero-dependency global elevation, elevation profiles, terrain slope/aspect and Earth-curvature + refraction aware line of sight, with an offline 1° grid and live AWS Terrain Tiles."
 readme = "README.md"
 requires-python = ">=3.9"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
-    {name = "shadojus"}
+    {name = "Shadojus"}
 ]
+keywords = ["elevation", "terrain", "dem", "line-of-sight", "terrarium", "srtm"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
-    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Operating System :: OS Independent",
     "Topic :: Scientific/Engineering :: GIS",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Shadojus/open-elevation-terrain"
+Issues = "https://github.com/Shadojus/open-elevation-terrain/issues"
+Changelog = "https://github.com/Shadojus/open-elevation-terrain/blob/main/CHANGELOG.md"
 
 [project.scripts]
 shadojus-elevation = "shadojus_elevation_terrain.cli:main"

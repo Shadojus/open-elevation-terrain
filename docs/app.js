@@ -276,14 +276,19 @@ map.addEventListener('pointermove', (e) => {
     view.cx -= (gesture.x - was.x) / size(); view.cy -= (gesture.y - was.y) / size(); clampView(); draw();
     return;
   }
-  let hit = null, bd = 64;
-  for (const l of seed?.landmarks ?? []) { const [x, y] = toScr(l.lat, l.lng), d = (x - p.x) ** 2 + (y - p.y) ** 2; if (d < bd) { bd = d; hit = l; } }
+  const hit = landmarkAt(p);
   tip.hidden = !hit;
-  if (hit) { tip.textContent = `${hit.name} · ${hit.elevationM} m`; tip.style.left = Math.max(4, Math.min(W - tip.offsetWidth - 4, p.x + 12)) + 'px'; tip.style.top = Math.min(H - 26, p.y + 12) + 'px'; }
+  if (hit) { tip.textContent = `${hit.name} · ${hit.elevationM} m · ${hit.kind} · click to use`; tip.style.left = Math.max(4, Math.min(W - tip.offsetWidth - 4, p.x + 12)) + 'px'; tip.style.top = Math.min(H - 26, p.y + 12) + 'px'; }
   const g = toGeo(p.x, p.y), el = elevHere(g.lat, g.lng);
   $('mapinfo').textContent = `${g.lat.toFixed(3)}, ${g.lng.toFixed(3)}${el ? ` · ${Math.round(el.m)} m (${el.src})` : ''}`;
 });
 map.addEventListener('pointerleave', () => { tip.hidden = true; });
+/** The bundled landmark within 8 px of a point on the map, if any. */
+function landmarkAt(p) {
+  let hit = null, bd = 64;
+  for (const l of seed?.landmarks ?? []) { const [x, y] = toScr(l.lat, l.lng), d = (x - p.x) ** 2 + (y - p.y) ** 2; if (d < bd) { bd = d; hit = l; } }
+  return hit;
+}
 map.addEventListener('pointerup', (e) => {
   if (!fingers.delete(e.pointerId)) return;
   const moved = gesture?.moved ?? 99; startGesture(99);
@@ -291,7 +296,7 @@ map.addEventListener('pointerup', (e) => {
   const p = local(e), now = performance.now();
   if (lastTap && now - lastTap.t < 350 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 24) { lastTap = null; zoomAt(2, p.x, p.y); return; } // double tap zooms, it never sets B onto A
   lastTap = { t: now, ...p };
-  const g = toGeo(p.x, p.y), q = { lat: +g.lat.toFixed(5), lng: +g.lng.toFixed(5) };
+  const g = landmarkAt(p) ?? toGeo(p.x, p.y), q = { lat: +g.lat.toFixed(5), lng: +g.lng.toFixed(5) }; // a tap on a landmark means the landmark
   if (!S.A || S.B) { S.A = q; S.B = null; } else S.B = q;
   $('preset').value = ''; syncInputs(); update();
 });
@@ -312,16 +317,28 @@ $('zreset').onclick = () => { view.z = 0; view.cx = 0.5; view.cy = 0.4; clampVie
 new ResizeObserver(resize).observe(map.parentElement);
 
 // ----------------------------------------------------------- inputs/model ---
-const PRESETS = {
-  'Mauna Kea → Mauna Loa': [19.8207, -155.4681, 19.4755, -155.6082],
-  'Mont Blanc → Matterhorn': [45.8326, 6.8652, 45.9763, 7.6586],
-  'Everest → Kangchenjunga': [27.9881, 86.925, 27.7025, 88.1475],
-  'Pic Gaspard → Pic de Finestrelles': [44.9767, 6.2397, 42.3539, 2.0278],
-};
-for (const k of Object.keys(PRESETS)) $('preset').add(new Option(k, k));
+// Example sightlines: one to start with, the rest from the bundled data (the same list every other surface serves).
+const START = { id: 'mont-blanc-matterhorn', en: 'Mont Blanc → Matterhorn', lat1: 45.8326, lon1: 6.8652, lat2: 45.9763, lon2: 7.6586, obsH: 2, tgtH: 2 };
+const PRESETS = new Map([[START.id, START]]);
+$('preset').add(new Option(START.en, START.id));
+const CONTINENTS = { EU: 'Europe', AS: 'Asia', AF: 'Africa', NA: 'North America', SA: 'South America', OC: 'Oceania' };
+function addRoutes(routes) {
+  const groups = new Map();
+  for (const r of routes) {
+    if (PRESETS.has(r.id)) continue;
+    PRESETS.set(r.id, r);
+    const label = CONTINENTS[r.continent] ?? 'Other';
+    if (!groups.has(label)) { const g = document.createElement('optgroup'); g.label = label; groups.set(label, g); $('preset').append(g); }
+    groups.get(label).append(new Option(r.en, r.id));
+  }
+}
+function usePreset(p) {
+  S.A = { lat: p.lat1, lng: p.lon1 }; S.B = { lat: p.lat2, lng: p.lon2 };
+  $('ah').value = p.obsH; $('bh').value = p.tgtH;
+}
 $('preset').onchange = (e) => {
-  const p = PRESETS[e.target.value]; if (!p) return;
-  S.A = { lat: p[0], lng: p[1] }; S.B = { lat: p[2], lng: p[3] }; syncInputs(); fitPath(); update();
+  const p = PRESETS.get(e.target.value); if (!p) return;
+  usePreset(p); syncInputs(); fitPath(); update();
 };
 function fitPath() {
   if (!S.A || !S.B || !W) return;
@@ -341,7 +358,35 @@ for (const id of ['alat', 'alng', 'blat', 'blng']) $(id).addEventListener('chang
   }
   $('preset').value = ''; syncInputs(); fitPath(); update();
 });
-for (const id of ['ah', 'bh', 'curv', 'k', 'n']) $(id).addEventListener('input', () => { $('kout').value = $('k').value; $('nout').value = $('n').value; update(); });
+const syncOutputs = () => { $('kout').value = $('k').value; $('nout').value = $('n').value; };
+for (const id of ['ah', 'bh', 'curv', 'k', 'n']) $(id).addEventListener('input', () => { syncOutputs(); update(); });
+
+// The address carries the whole state (#a=lat,lng&b=lat,lng&ah=2&bh=2&k=0.13&n=200&curv=1), so a view can be shared.
+const num = (v, lo, hi) => { const n = v === null || v === '' ? NaN : Number(v); return n >= lo && n <= hi ? n : null; };
+function readHash() {
+  const q = new URLSearchParams(location.hash.slice(1)), pt = (key) => {
+    const [lat, lng, more] = (q.get(key) ?? '').split(',');
+    const p = { lat: num(lat, -90, 90), lng: num(lng, -180, 180) };
+    return more === undefined && p.lat !== null && p.lng !== null ? p : null;
+  };
+  const A = pt('a'), B = pt('b');
+  if (!A || !B) return false;
+  S.A = A; S.B = B;
+  for (const [key, id, lo, hi] of [['ah', 'ah', 0, 1e5], ['bh', 'bh', 0, 1e5], ['k', 'k', 0, 0.25], ['n', 'n', 32, 512]]) { const v = num(q.get(key), lo, hi); if (v !== null) $(id).value = v; }
+  if (q.has('curv')) $('curv').checked = q.get('curv') !== '0';
+  return true;
+}
+function writeHash() {
+  const pt = (p) => `${p.lat},${p.lng}`;
+  const h = S.A && S.B ? `#a=${pt(S.A)}&b=${pt(S.B)}&ah=${+$('ah').value || 0}&bh=${+$('bh').value || 0}&k=${$('k').value}&n=${$('n').value}&curv=${$('curv').checked ? 1 : 0}` : ' ';
+  if (h !== location.hash) history.replaceState(null, '', h === ' ' ? location.pathname + location.search : h);
+}
+addEventListener('hashchange', () => { if (readHash()) { $('preset').value = ''; syncOutputs(); syncInputs(); fitPath(); update(); } });
+$('share').onclick = async () => {
+  writeHash();
+  try { await navigator.clipboard.writeText(location.href); $('share').textContent = 'link copied'; } catch { $('share').textContent = 'link is in the address bar'; }
+  setTimeout(() => { $('share').textContent = 'copy link to this view'; }, 2500);
+};
 $('swap').onclick = () => {
   if (!S.A || !S.B) return;
   [S.A, S.B] = [S.B, S.A]; [$('ah').value, $('bh').value] = [$('bh').value, $('ah').value];
@@ -352,7 +397,7 @@ $('swap').onclick = () => {
 let cached = null, token = 0;
 /** Shows the result for A and B. The verdict waits for the terrain tiles; the coarse 1° grid only steps in when they fail. */
 async function update() {
-  draw();
+  draw(); writeHash();
   const my = ++token;
   if (!S.A || !S.B) { cached = null; clearResult(S.A ? 'now pick B on the map' : 'pick A on the map'); return; }
   const n = +$('n').value, key = [S.A.lat, S.A.lng, S.B.lat, S.B.lng, n].join();
@@ -458,16 +503,15 @@ svgEl.addEventListener('keydown', (e) => {
 });
 
 // ------------------------------------------------------------------- init ---
-const START = 'Mont Blanc → Matterhorn';
-$('preset').value = START;
-S.A = { lat: PRESETS[START][0], lng: PRESETS[START][1] }; S.B = { lat: PRESETS[START][2], lng: PRESETS[START][3] };
-syncInputs(); resize(); fitPath(); update();
+if (readHash()) $('preset').value = ''; else { $('preset').value = START.id; usePreset(START); }
+syncOutputs(); syncInputs(); resize(); fitPath(); update();
 
 (async function loadGrid() {
   try {
     const meta = await (await fetch('data/seed.json')).json();
     const elev = decodeElev(await loadImg('data/dem.png'), meta.grid.width, meta.grid.height);
     seed = meta; grid = { elev };
+    addRoutes(meta.routes ?? []);
     const N = 720; // Mercator picture of the 1° grid, shown until tiles arrive
     const lats = Array.from({ length: N }, (_, y) => mercLat((y + 0.5) / N));
     grid.canvas = paint(N, N, (x, y) => gridElev(lats[y], (x + 0.5) / N * 360 - 180));
