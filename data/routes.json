@@ -22,5 +22,5 @@
  {"id":"teide-gran-canaria","lat1":28.2724,"lon1":-16.6425,"lat2":27.9619,"lon2":-15.5714,"obsH":2,"tgtH":4,"samples":48,"continent":"AF","de":"Pico del Teide → Pico de las Nieves Gran Canaria","en":"Pico del Teide → Pico de las Nieves Gran Canaria"},
  {"id":"etna-taormina","lat1":37.751,"lon1":14.9934,"lat2":37.8516,"lon2":15.2853,"obsH":2,"tgtH":10,"samples":36,"continent":"EU","de":"Ätna → Taormina / Ionisches Meer","en":"Mount Etna → Taormina / Ionian Coast"},
  {"id":"damavand-tehran","lat1":35.9556,"lon1":52.1097,"lat2":35.7448,"lon2":51.3753,"obsH":2,"tgtH":315,"samples":48,"continent":"AS","de":"Damavand → Teheran Milad Tower","en":"Mount Damavand → Tehran Milad Tower"},
- {"id":"illimani-la-paz","lat1":-16.6438,"lon1":-67.7914,"lat2":-16.4997,"lon2":-68.1461,"obsH":2,"tgtH":15,"samples":36,"continent":"SA","de":"Illimani → La Paz Altiplano","en":"Illimani → La Paz Altiplano"}
+ {"id":"illimani-la-paz","lat1":-16.6541,"lon1":-67.7848,"lat2":-16.4997,"lon2":-68.1461,"obsH":2,"tgtH":15,"samples":36,"continent":"SA","de":"Illimani → La Paz Altiplano","en":"Illimani → La Paz Altiplano"}
 ]
