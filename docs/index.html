@@ -19,7 +19,7 @@
 
 <main>
   <section class="panel" aria-label="World map">
-    <div class="ph"><span>MAP · tap A, then B · drag to pan · wheel or pinch to zoom</span><span id="mapinfo" class="mono">—</span></div>
+    <div class="ph"><span>MAP · tap A, then B (dots are landmarks) · drag to pan · wheel or pinch to zoom</span><span id="mapinfo" class="mono">—</span></div>
     <div class="mapwrap">
       <canvas id="map" tabindex="0" aria-label="World elevation map. Click to place points A and B. Arrow keys pan, plus and minus zoom."></canvas>
       <div id="tip" class="tip" hidden></div>
@@ -42,7 +42,8 @@
       </fieldset>
     </div>
     <div class="row"><button id="swap" class="wide-btn" type="button">⇄ swap A and B</button></div>
-    <label class="row">preset
+    <div class="row"><button id="share" class="wide-btn" type="button">copy link to this view</button></div>
+    <label class="row">example sightline
       <select id="preset"><option value="">— choose —</option></select>
     </label>
     <div class="ph"><span>MODEL</span></div>

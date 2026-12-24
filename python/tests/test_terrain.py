@@ -398,6 +398,88 @@ class TestLiveMockFetch(unittest.TestCase):
             terrain.assert_allowed_url("https://s3.amazonaws.com/other-path/1/1/1.png")
 
 
+class TestSameRulesAsNode(unittest.TestCase):
+    def test_failed_live_lookup_falls_back_to_the_grid(self):
+        def broken(url: str) -> bytes:
+            raise OSError("HTTP 503")
+
+        r = terrain.get_elevation(27.9881, 86.9250, live=True, fetch=broken, cache=terrain.TileCache())
+        self.assertEqual((r["source"], r["fallback"], r["zoom"]), ("offline-grid", True, None))
+        self.assertIn("503", r["live_error"])
+        self.assertEqual(r["elevation_m"], terrain.get_elevation(27.9881, 86.9250)["elevation_m"])
+
+    def test_a_path_is_never_a_mix_of_tile_and_grid_samples(self):
+        tile = png.encode_terrarium(8, 8, [1234.0] * 64)
+        calls = []
+
+        def flaky(url: str) -> bytes:
+            calls.append(url)
+            if len(calls) == 2:
+                raise OSError("HTTP 500")
+            return tile
+
+        a, b = (46.0, 7.0), (46.0, 7.5)
+        live = terrain.elevation_profile([a, b], samples=12, live=True, fetch=flaky, cache=terrain.TileCache())
+        grid = terrain.elevation_profile([a, b], samples=12)
+        self.assertEqual(live["source"], "offline-grid")
+        self.assertTrue(live["fallback"])
+        self.assertEqual([s["elevation_m"] for s in live["samples"]], [s["elevation_m"] for s in grid["samples"]])
+
+        # offline: tiles in the cache are used only when they cover every sample
+        cache = terrain.TileCache()
+        terrain.get_elevation(46.0, 7.0, live=True, fetch=lambda u: tile, cache=cache)
+        part = terrain.elevation_profile([a, b], samples=12, cache=cache)
+        self.assertEqual((part["source"], part["zoom"]), ("grid", None))
+        ok = terrain.line_of_sight(a, b, live=True, fetch=lambda u: tile, cache=terrain.TileCache())
+        self.assertEqual((ok["source"], ok["zoom"]), ("terrarium", 12))
+        self.assertEqual({s["elevation_m"] for s in ok["profile"]}, {1234.0})
+
+    def test_input_is_checked_not_guessed(self):
+        a, b = (46, 7), (46.5, 7.5)
+        for kw in ({"zoom": "abc"}, {"zoom": True}, {"zoom": float("nan")}):
+            with self.assertRaises(ValueError):
+                terrain.get_elevation(1, 2, **kw)
+        self.assertEqual(terrain.get_elevation(1, 2, zoom=99)["source"], "grid")
+        for kw in ({"elevations": [1, 2, "x"]}, {"elevations": [1]}, {"elevations": "12"},
+                   {"elevations": [1, float("nan")]}, {"refraction_k": "abc"}, {"refraction_k": 1},
+                   {"observer_elevation_m": float("inf")}):
+            with self.assertRaises(ValueError):
+                terrain.line_of_sight(a, b, **kw)
+        r = terrain.line_of_sight(a, b, elevations=[100, 0, 5000, 0, 100])
+        self.assertEqual((len(r["profile"]), r["source"], r["zoom"], r["visible"]), (5, "given", None, False))
+        with self.assertRaises(ValueError):
+            terrain.list_landmarks(kind="mountain")
+        with self.assertRaises(ValueError):
+            terrain.list_landmarks(limit="many")
+        self.assertEqual(len(terrain.list_landmarks(limit=0)), 1)
+
+    def test_rounding_is_half_up_like_javascript(self):
+        self.assertEqual(terrain.terrain.round1(0.25), 0.3)
+        self.assertEqual(terrain.terrain.round1(-0.25), -0.2)
+        self.assertEqual(terrain.terrain.round2(1.005), 1.0)  # 1.005 is 1.00499… in binary
+        self.assertEqual(terrain.cardinal(11.25), "NNE")
+
+    def test_landmarks_and_routes_match_the_bundle(self):
+        seed = terrain.load_seed()
+        self.assertEqual(len(terrain.list_landmarks(limit=500)), min(500, len(seed["landmarks"])))
+        self.assertEqual(sorted({l["kind"] for l in seed["landmarks"]} - set(terrain.LANDMARK_KINDS)), [])
+        self.assertTrue(all(l["kind"] == "pass" for l in terrain.list_landmarks(kind="pass")))
+        self.assertGreater(len(terrain.list_landmarks(kind="pass")), 5)
+        de = next(l for l in seed["landmarks"] if l.get("nameDe"))
+        self.assertIn(de["id"], [l["id"] for l in terrain.list_landmarks(q=de["nameDe"])])
+        routes = terrain.list_sightline_routes()
+        self.assertEqual(len(routes), len(seed["routes"]))
+        r = routes[0]
+        los = terrain.line_of_sight((r["lat1"], r["lon1"]), (r["lat2"], r["lon2"]),
+                                    observer_height_m=r["observer_height_m"],
+                                    target_height_m=r["target_height_m"], samples=r["samples"])
+        self.assertIn("visible", los)
+
+    def test_version_matches_the_node_package(self):
+        with open(_REPO_ROOT / "package.json", encoding="utf-8") as f:
+            self.assertEqual(terrain.VERSION, json.load(f)["version"])
+        self.assertEqual(terrain.__version__, terrain.VERSION)
+
 
 class TestLimits(unittest.TestCase):
     def test_png_never_inflates_past_header_size(self):
@@ -447,6 +529,7 @@ class TestCLI(unittest.TestCase):
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             cwd=str(_REPO_ROOT),
             env=env,
         )
@@ -511,6 +594,15 @@ class TestCLI(unittest.TestCase):
         data = json.loads(res.stdout)
         self.assertEqual(len(data), 2)
         self.assertEqual(data[0]["id"], "everest")
+
+    def test_cli_routes_and_bad_input(self):
+        res = self._run_cli("routes", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(json.loads(res.stdout)), len(terrain.list_sightline_routes()))
+        self.assertEqual(self._run_cli("elevation", "91", "0").returncode, 2)
+        self.assertEqual(self._run_cli("landmarks", "--kind", "mountain").returncode, 2)
+        self.assertEqual(self._run_cli("landmarks", "--id", "no-such-place").returncode, 1)
+        self.assertEqual(self._run_cli("--version").stdout.strip(), terrain.VERSION)
 
     def test_cli_human_output(self):
         res = self._run_cli("elevation", "27.9881", "86.9250")

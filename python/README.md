@@ -1,68 +1,74 @@
 # shadojus-elevation-terrain
 
-Zero-dependency Python 3.9+ library and CLI for global elevation queries, great-circle elevation profiles, Horn 3x3 slope/aspect calculations, and curvature/refraction-aware line of sight.
+Python port of [open-elevation-terrain](https://github.com/Shadojus/open-elevation-terrain): global elevation,
+great-circle elevation profiles, Horn 3×3 slope/aspect and line of sight with Earth curvature and
+atmospheric refraction. Python 3.9+, standard library only (no GDAL, no numpy, no Pillow).
 
-- **Offline by default**: Bundled global DEM grid derived from SRTM, GMTED2010, and ETOPO1.
-- **Pure Python standard library**: Zero external dependencies (no GDAL, no numpy, no Pillow).
-- **Terrarium tile codec**: Built-in pure-Python PNG decoder & encoder supporting filters 0-4, 8/16-bit, and palette images, with Mapzen/AWS Terrarium elevation decoding.
-- **Atmospheric refraction & Earth curvature**: Physically grounded line-of-sight analysis with adjustable refraction coefficient `k` (default 0.13) and sea surface modeling.
+It follows the same rules and returns the same numbers as the Node library; result keys are `snake_case`.
+
+- **Offline by default:** a bundled global 1° grid answers every call without network.
+- **Live on request:** `live=True` reads AWS Terrain Tiles (~30 m at zoom 12). Only that bucket is contacted,
+  redirects are refused. If a tile cannot be loaded, the whole result comes from the offline grid and says so
+  (`source == "offline-grid"`, `fallback`, `live_error`). A profile or line of sight never mixes the two.
+- **PNG/Terrarium codec** in pure Python (filters 0–4, 8/16 bit, palette, CRC check).
 
 ## Installation
 
+Not on PyPI. Install from a clone:
+
 ```bash
-pip install .
+git clone https://github.com/Shadojus/open-elevation-terrain.git
+pip install ./open-elevation-terrain/python
 ```
 
-## Python API
+## API
 
 ```python
 from shadojus_elevation_terrain import (
-    get_elevation,
-    elevation_profile,
-    terrain_slope,
-    line_of_sight,
-    list_landmarks,
-    nearest_landmarks,
+    get_elevation, elevation_profile, terrain_slope, line_of_sight,
+    list_landmarks, nearest_landmarks, list_sightline_routes, TileCache,
 )
 
-# 1. Point elevation
-res = get_elevation(27.9881, 86.9250)
-print(res["elevation_m"])  # ~3602.1 m (from bundled grid)
+get_elevation(27.9881, 86.9250)["elevation_m"]            # 3602.1, from the 1° grid
+get_elevation(27.9881, 86.9250, live=True)["elevation_m"]  # ~8700, from a zoom-12 tile
 
-# 2. Elevation profile
-prof = elevation_profile([(27.9881, 86.9250), (28.0, 87.0)], samples=10)
-print(f"Distance: {prof['distance_km']} km, Gain: {prof['gain_m']} m")
+prof = elevation_profile([(45.8326, 6.8652), (45.9764, 7.6586)], samples=64, live=True)
+print(prof["distance_km"], prof["gain_m"], prof["source"], prof["zoom"])
 
-# 3. Terrain slope & aspect
-slp = terrain_slope(27.9881, 86.9250)
-print(f"Slope: {slp['slope_deg']} deg, Aspect: {slp['aspect_cardinal']}")
+slope = terrain_slope(45.9764, 7.6586, live=True)
+print(slope["slope_deg"], slope["aspect_cardinal"])
 
-# 4. Line of sight
-los = line_of_sight((27.9881, 86.9250), (28.0, 87.0))
-print(f"Visible: {los['visible']}, Max obstruction: {los['max_obstruction_m']} m")
+los = line_of_sight((45.8326, 6.8652), (45.9764, 7.6586), observer_height_m=2, target_height_m=2,
+                    refraction_k=0.13, live=True)
+print(los["visible"], los["max_obstruction_m"], los["blocked_at"])
 
-# 5. Landmarks
-peaks = list_landmarks(kind="peak", limit=5)
-nearest = nearest_landmarks(27.9881, 86.9250, limit=3)
+# your own terrain: one ground elevation per sample, observer to target
+line_of_sight((46, 7), (46.5, 7.5), elevations=[400, 380, 900, 420, 410])
+
+list_landmarks(kind="pass", country="CH")      # kinds: see LANDMARK_KINDS
+nearest_landmarks(47.27, 11.40, limit=3)
+list_sightline_routes()                         # 24 example sightlines
 ```
 
-## CLI Usage
+`cache=TileCache()` keeps tiles for one object; without it a module-wide in-memory cache is used.
+Invalid input raises `RangeError` (a `ValueError`); numbers are never guessed.
+
+## CLI
 
 ```bash
-# Point elevation
-shadojus-elevation elevation 27.9881 86.9250
-
-# Profile
-shadojus-elevation profile 27.9881 86.9250 28.0 87.0 --samples 16
-
-# Slope
-shadojus-elevation slope 27.9881 86.9250
-
-# Line of sight
-shadojus-elevation los 27.9881 86.9250 28.0 87.0
-
-# Landmarks
-shadojus-elevation landmarks --near 27.9881 86.9250 --limit 5
+shadojus-elevation elevation 27.9881 86.9250 --live
+shadojus-elevation profile 45.8326,6.8652 45.9764,7.6586 --samples 64 --live
+shadojus-elevation slope 45.9764 7.6586 --live
+shadojus-elevation los 45.8326,6.8652 45.9764,7.6586 --live
+shadojus-elevation landmarks --near 47.27 11.40 --limit 5
+shadojus-elevation landmarks -q matterhorn
+shadojus-elevation routes
 ```
 
-Pass `--json` to any command for structured JSON output.
+`--json` gives structured output. Exit codes: 0 ok, 1 not found or failure, 2 invalid input.
+Without installing: `python -m shadojus_elevation_terrain …` from the `python/` folder.
+
+## Licence
+
+Code: MIT. Elevation data: Terrain Tiles (Mapzen / AWS Open Data; SRTM, GMTED2010, ETOPO1 and others);
+landmark names in part from Wikidata (CC0) and GeoNames (CC BY 4.0). See `NOTICE` and `data/SOURCES.json` in the repository.

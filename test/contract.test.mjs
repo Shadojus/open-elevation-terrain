@@ -11,8 +11,8 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import * as T from '../src/index.mjs';
 import { createServer, RateLimiter, rateKey, openApi } from '../src/server.mjs';
-import { createHandler, TOOLS, PROTOCOL_VERSION, serveStdio } from '../src/mcp.mjs';
-import { run } from '../src/cli.mjs';
+import { createHandler, TOOLS, PROTOCOL_VERSION, PROTOCOL_VERSIONS, serveStdio } from '../src/mcp.mjs';
+import { run, parseArgs } from '../src/cli.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg ?? ''} expected ${b} ± ${tol}, got ${a}`);
@@ -102,21 +102,33 @@ test('slippy-map tile math', () => {
 });
 
 // --------------------------------------------------------- data bundle ---
-test('seed.json + dem.png bundle: grid integrity, ~100 landmarks, sources', () => {
+test('seed.json + dem.png bundle: grid integrity, landmarks, routes, sources', () => {
   const seed = T.loadSeed();
   const png = readFileSync(join(ROOT, 'data', seed.grid.file));
   assert.equal(createHash('sha256').update(png).digest('hex'), seed.grid.sha256);
   const g = T.loadGrid();
   assert.equal(g.elevations.length, g.width * g.height);
   assert.equal(g.width * g.resDeg, 360); assert.equal(g.height * g.resDeg, 180);
-  assert.ok(seed.landmarks.length >= 100, `landmarks: ${seed.landmarks.length}`);
+  assert.ok(seed.landmarks.length >= 500, `landmarks: ${seed.landmarks.length}`);
   assert.equal(new Set(seed.landmarks.map((l) => l.id)).size, seed.landmarks.length);
   for (const l of seed.landmarks) {
     assert.ok(T.LANDMARK_KINDS.includes(l.kind), l.id);
     assert.ok(Math.abs(l.lat) <= 90 && Math.abs(l.lng) <= 180, l.id);
     for (const k of ['elevationM', 'demElevationM', 'gridElevationM']) assert.equal(typeof l[k], 'number', `${l.id}.${k}`);
     assert.match(l.country, /^[A-Z]{2}$/);
+    assert.match(l.id, /^[a-z0-9-]{1,64}$/);
+    assert.equal(l.demZoom, 12, l.id);
+    // a summit sits where the tiles say there is one: no feet for metres, no misplaced coordinates
+    // Antarctica is only coarsely covered by the Terrain Tiles, summits there are flattened.
+    if ((l.kind === 'peak' || l.kind === 'volcano') && l.country !== 'AQ') assert.ok(l.elevationM - l.demElevationM <= Math.max(350, 0.06 * l.elevationM) && l.demElevationM - l.elevationM <= 120, `${l.id}: published ${l.elevationM}, tiles ${l.demElevationM}`);
+    if (l.kind === 'lake' && !/Caspian|Baikal|Titicaca/.test(l.name)) assert.ok(Math.abs(l.elevationM - l.demElevationM) <= 40, l.id);
+    if (l.kind !== 'canyon') assert.doesNotMatch(l.name, /\b(River|Ocean|Channel|Bight|Gulf)\b/, 'rivers and seas have no single elevation');
   }
+  assert.ok(seed.landmarks.filter((l) => l.demElevationM !== l.elevationM).length > seed.landmarks.length / 2, 'demElevationM is measured, not copied from the published figure');
+  assert.equal(seed.routes.length, 24);
+  assert.deepEqual(T.listSightlineRoutes(), seed.routes);
+  for (const r of seed.routes) assert.ok(Math.abs(r.lat1) <= 90 && Math.abs(r.lat2) <= 90 && r.obsH >= 0 && r.tgtH >= 0 && r.en && r.de, r.id);
+  assert.equal(T.loadWorldLandmarks().count, seed.landmarks.length);
   const ev = T.getLandmark('everest');
   assert.equal(ev.elevationM, 8849); assert.ok(ev.demElevationM > 8500, 'Terrain Tiles Everest summit sample');
   assert.ok(T.getLandmark('dead-sea').demElevationM < -300);
@@ -136,6 +148,11 @@ test('package.json is zero-dependency', () => {
   assert.equal(pkg.name, '@shadojus/open-elevation-terrain');
   assert.deepEqual(pkg.dependencies, {});
   assert.equal(pkg.devDependencies, undefined);
+  // one version on every surface
+  assert.equal(pkg.version, T.VERSION);
+  assert.match(readFileSync(join(ROOT, 'python', 'pyproject.toml'), 'utf8'), new RegExp(`^version = "${T.VERSION}"$`, 'm'));
+  assert.match(readFileSync(join(ROOT, 'python', 'shadojus_elevation_terrain', 'terrain.py'), 'utf8'), new RegExp(`^VERSION = "${T.VERSION}"$`, 'm'));
+  assert.match(readFileSync(join(ROOT, 'CHANGELOG.md'), 'utf8'), new RegExp(`^## ${T.VERSION.replaceAll('.', '\\.')} `, 'm'));
 });
 
 // ------------------------------------------------------- offline lookups ---
@@ -356,7 +373,8 @@ test('REST: health, OpenAPI 3.1.0, elevation, profile, slope, los, landmarks, ET
     assert.equal(r.status, 200); assert.equal(body.status, 'ok');
     ({ body } = await get('/openapi.json'));
     assert.equal(body.openapi, '3.1.0');
-    for (const p of ['/health', '/openapi.json', '/v1/elevation', '/v1/profile', '/v1/slope', '/v1/los', '/v1/landmarks']) assert.ok(body.paths[p], p);
+    for (const p of ['/health', '/openapi.json', '/v1/elevation', '/v1/profile', '/v1/slope', '/v1/los', '/v1/landmarks', '/v1/landmarks/{id}', '/v1/routes', '/v1/sources']) assert.ok(body.paths[p], p);
+    for (const [, item] of Object.entries(body.paths)) for (const ref of JSON.stringify(item).match(/#\/components\/schemas\/\w+/g) ?? []) assert.ok(body.components.schemas[ref.split('/').pop()], ref);
     ({ r, body } = await get('/v1/elevation?lat=27.9881&lon=86.925'));
     assert.equal(r.status, 200); assert.equal(body.source, 'grid');
     const etag = r.headers.get('etag');
@@ -376,6 +394,9 @@ test('REST: health, OpenAPI 3.1.0, elevation, profile, slope, los, landmarks, ET
     assert.equal(body.landmarks[0].id, 'innsbruck');
     ({ r, body } = await get('/v1/landmarks/everest'));
     assert.equal(body.elevationM, 8849);
+    ({ r, body } = await get('/v1/routes'));
+    assert.equal(body.count, 24); assert.equal(body.routes[0].id, 'zugspitze-muenchen');
+    assert.match(r.headers.get('access-control-expose-headers'), /X-RateLimit-Remaining/);
   });
 });
 
@@ -410,15 +431,19 @@ test('RateLimiter keys IPv6 by /64 and returns 429', async () => {
 });
 
 // ------------------------------------------------------------------ MCP ---
-test('MCP: initialize, tools/list and all six tools', async () => {
+test('MCP: initialize, tools/list and all seven tools', async () => {
   const h = createHandler({ fetchImpl: mockFetch() });
   const init = await h({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
-  assert.equal(init.result.protocolVersion, '2024-11-05'); assert.equal(PROTOCOL_VERSION, '2024-11-05');
+  assert.equal(init.result.protocolVersion, PROTOCOL_VERSION); assert.equal(PROTOCOL_VERSION, '2025-11-25');
+  // the client's revision is echoed when the server speaks it, otherwise the newest one is offered
+  for (const v of PROTOCOL_VERSIONS) assert.equal((await h({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: v } })).result.protocolVersion, v);
+  assert.equal((await h({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '1999-01-01' } })).result.protocolVersion, PROTOCOL_VERSION);
   const list = await h({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   assert.deepEqual(list.result.tools.map((t) => t.name), [
-    'get_point_elevation', 'compute_elevation_profile', 'compute_terrain_slope', 'check_line_of_sight', 'list_landmarks', 'list_elevation_sources',
+    'get_point_elevation', 'compute_elevation_profile', 'compute_terrain_slope', 'check_line_of_sight', 'list_landmarks', 'list_sightline_routes', 'list_elevation_sources',
   ]);
-  assert.equal(TOOLS.length, 6);
+  assert.equal(TOOLS.length, 7);
+  assert.ok(TOOLS.every((t) => t.annotations.readOnlyHint === true && t.inputSchema.type === 'object'));
   const call = async (name, args) => JSON.parse((await h({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name, arguments: args } })).result.content[0].text);
   assert.equal((await call('get_point_elevation', { lat: 27.9881, lng: 86.925 })).source, 'grid');
   assert.equal((await call('get_point_elevation', { lat: 0.01, lng: 0.01, live: true })).source, 'terrarium');
@@ -430,6 +455,9 @@ test('MCP: initialize, tools/list and all six tools', async () => {
   assert.equal(lm.count, 5);
   const srcs = await call('list_elevation_sources', {});
   assert.ok(srcs.sources.length >= 4);
+  assert.equal((await call('list_sightline_routes', {})).count, 24);
+  assert.equal((await call('list_landmarks', { lat: 47.27, lng: 11.4, limit: 1 })).landmarks[0].id, 'innsbruck');
+  for (const args of [{ lat: 47 }, { kind: 'moon' }, { limit: 'many' }]) assert.equal((await h({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_landmarks', arguments: args } })).result.isError, true, JSON.stringify(args));
   const bad = await h({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'get_point_elevation', arguments: { lat: 200, lng: 0 } } });
   assert.equal(bad.result.isError, true);
   assert.equal((await h({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'nope' } })).error.code, -32602);
@@ -451,8 +479,8 @@ test('MCP stdio transport (in-process and subprocess)', async () => {
   const child = spawn(process.execPath, [join(ROOT, 'src', 'mcp.mjs')], { stdio: ['pipe', 'pipe', 'inherit'] });
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/list' }) + '\n');
   const [chunk] = await once(child.stdout, 'data');
-  assert.equal(JSON.parse(chunk.toString().split('\n')[0]).result.tools.length, 6);
   child.kill();
+  assert.equal(JSON.parse(chunk.toString().split('\n')[0]).result.tools.length, 7);
 });
 
 // ---------------------------------------------------------- input handling ---
@@ -522,6 +550,103 @@ test('CLI commands (both <lat>,<lng> and <lat> <lng>)', async () => {
   assert.equal(JSON.parse(lines.pop()).source, 'terrarium');
   assert.equal(await run(['los', '0,0', '--json'], { out }), 2);
   assert.equal(await run([], { out }), 1);
+  lines.length = 0;
+  assert.equal(await run(['routes', '--json'], { out }), 0);
+  assert.equal(JSON.parse(lines.pop()).length, 24);
+  assert.equal(await run(['landmarks', 'bodensee', '--json'], { out }), 0);
+  assert.equal(JSON.parse(lines.pop())[0].id, 'lake-constance', 'German names are searched too');
+  assert.equal(await run(['--version'], { out }), 0);
+  assert.equal(lines.pop(), T.VERSION);
+  // a mistyped or incomplete option is an error, it never silently changes what is computed
+  for (const argv of [['elevation', '0', '0', '--lvie', '--json'], ['profile', '45,7', '46,7', '--samples', '--json'], ['elevation', '0', '0', '--zoom', 'abc', '--json'],
+    ['landmarks', '--limit', 'many', '--json'], ['landmarks', '--kind', 'moon', '--json'], ['slope', '46,7.5', '--spacing', 'wide', '--json']]) {
+    assert.equal(await run(argv, { out }), 2, argv.join(' '));
+    assert.ok(JSON.parse(lines.pop()).error, argv.join(' '));
+  }
+  assert.throws(() => parseArgs(['--port']), /needs a value/);
+  assert.deepEqual(parseArgs(['landmarks', '--near', '47.27', '11.4', '--json']).flags, { near: '47.27,11.4', json: true });
+  assert.deepEqual(parseArgs(['los', '19.82', '-155.46', '19.47', '-155.6']).pos.length, 5, 'negative coordinates are positionals');
   const sub = spawnSync(process.execPath, [join(ROOT, 'src', 'cli.mjs'), 'elevation', '31.559', '35.4732'], { encoding: 'utf8' });
   assert.equal(sub.status, 0); assert.match(sub.stdout, / m /);
+});
+
+// ------------------------------------------------------------ consistency ---
+test('a path is never a mix of tile and grid samples', async () => {
+  // offline with a cache that holds one tile: inside it the tile answers, a path that leaves it uses the grid throughout
+  const cache = new T.TileCache();
+  await T.getElevation(0.01, 0.01, { live: true, zoom: 12, fetchImpl: mockFetch(), cache });
+  const inside = await T.elevationProfile([[0.01, 0.01], [0.02, 0.02]], { samples: 6, zoom: 12, cache });
+  assert.equal(inside.source, 'cache'); assert.equal(inside.zoom, 12);
+  const leaving = await T.elevationProfile([[0.01, 0.01], [3, 3]], { samples: 6, zoom: 12, cache });
+  assert.equal(leaving.source, 'grid'); assert.equal(leaving.zoom, null);
+  assert.deepEqual(leaving.samples.map((s) => s.elevationM), (await T.elevationProfile([[0.01, 0.01], [3, 3]], { samples: 6, cache: new T.TileCache() })).samples.map((s) => s.elevationM));
+
+  // live with one tile missing: the whole path falls back, and says so
+  const log = [];
+  const flaky = async (url, init) => (/\/2049\//.test(url) ? new Response('x', { status: 503 }) : mockFetch(log)(url, init));
+  const los = await T.lineOfSight([0.01, 0.01], [0.01, 0.2], { live: true, zoom: 12, fetchImpl: flaky, cache: new T.TileCache() });
+  assert.equal(los.source, 'offline-grid'); assert.equal(los.fallback, true); assert.match(los.liveError, /HTTP 503/);
+  const gridLos = await T.lineOfSight([0.01, 0.01], [0.01, 0.2], { cache: new T.TileCache() });
+  assert.deepEqual(los.profile, gridLos.profile);
+  const slope = await T.terrainSlope(0.01, 0.0878, { live: true, zoom: 12, fetchImpl: flaky, cache: new T.TileCache() }); // kernel straddles the missing tile
+  assert.equal(slope.source, 'offline-grid'); assert.equal(slope.fallback, true); near(slope.spacingM, 111320, 1);
+});
+
+test('live lookups use the same zoom on every surface and never follow redirects', async () => {
+  const seen = [];
+  const fetchImpl = async (url, init) => { seen.push(init); return mockFetch()(url, init); };
+  const lib = await T.elevationProfile([[0.01, 0.01], [0.02, 0.05]], { samples: 8, live: true, fetchImpl, cache: new T.TileCache() });
+  assert.equal(lib.zoom, 12, 'the library default is zoom 12, as documented for REST, MCP and Python');
+  assert.ok(seen.length > 0 && seen.every((i) => i.redirect === 'error'));
+  for (const zoom of ['abc', '', true, [], NaN]) await assert.rejects(T.getElevation(1, 1, { zoom }), RangeError, `zoom ${JSON.stringify(zoom)}`);
+  assert.equal((await T.getElevation(0.01, 0.01, { live: true, zoom: null, fetchImpl: mockFetch(), cache: new T.TileCache() })).zoom, 12);
+  assert.equal((await T.getElevation(0.01, 0.01, { live: true, zoom: 99, fetchImpl: mockFetch(), cache: new T.TileCache() })).zoom, 15);
+});
+
+test('lineOfSight with given elevations: the count is the sample count and bad values are errors', async () => {
+  const flat = Array(20).fill(0);
+  const r = await T.lineOfSight([0, 0], [0, 0.1], { elevations: flat, samples: 48, observerHeightM: 10, targetHeightM: 10 });
+  assert.equal(r.profile.length, 20); assert.equal(r.source, 'given'); assert.equal(r.visible, true);
+  const wall = flat.slice(); wall[10] = 500;
+  assert.equal((await T.lineOfSight([0, 0], [0, 0.1], { elevations: wall })).visible, false);
+  for (const elevations of [[0], 'abc', [0, NaN, 0], [0, null, 0], [0, 'x', 0], Array(2000).fill(0)]) {
+    await assert.rejects(T.lineOfSight([0, 0], [0, 0.1], { elevations }), RangeError, JSON.stringify(elevations).slice(0, 30));
+  }
+  await assert.rejects(T.lineOfSight([0, 0], [0, 0.1], { observerElevationM: 'high' }), RangeError);
+  assert.equal((await T.lineOfSight([0, 0], [0, 0.1], { observerElevationM: 250 })).observer.groundM, 250);
+});
+
+test('landmark filters reject what they do not understand', () => {
+  assert.throws(() => T.listLandmarks({ kind: 'moon' }), RangeError);
+  assert.throws(() => T.listLandmarks({ limit: 'many' }), RangeError);
+  assert.throws(() => T.nearestLandmarks(47, 11, { limit: {} }), RangeError);
+  assert.equal(T.listLandmarks({ kind: 'pass' }).length, 21);
+  assert.ok(T.listLandmarks({ kind: 'pass' }).every((l) => /pass|col |paso|abra|joch/i.test(l.name)), 'passes are passes');
+  assert.equal(T.listLandmarks({ q: 'bodensee' })[0].id, 'lake-constance');
+  assert.equal(T.listLandmarks({ country: 'ch', kind: 'lake' }).every((l) => l.country === 'CH' && l.kind === 'lake'), true);
+  assert.equal(T.listLandmarks({ limit: 3 }).length, 3);
+  assert.equal(T.nearestLandmarks(47.27, 11.4).length, 5);
+});
+
+test('REST: live can be switched off, clients are told apart by clientAddress', async () => {
+  await withServer({ allowLive: false, fetchImpl: async () => { throw new Error('must not be called'); } }, async (base) => {
+    const body = await (await fetch(base + '/v1/elevation?lat=0.01&lng=0.01&live=1')).json();
+    assert.equal(body.source, 'grid');
+    assert.equal((await (await fetch(base + '/health')).json()).live, false);
+  });
+  let n = 0;
+  await withServer({ limiter: new RateLimiter({ max: 1 }), clientAddress: () => `198.51.100.${++n}` }, async (base) => {
+    assert.equal((await fetch(base + '/health')).status, 200);
+    assert.equal((await fetch(base + '/health')).status, 200, 'a second client has its own budget');
+  });
+});
+
+test('type declarations name exactly what each entry point exports', async () => {
+  const { readFileSync } = await import('node:fs');
+  for (const name of ['index', 'terrarium', 'server', 'mcp']) {
+    const real = Object.keys(await import(`../src/${name}.mjs`)).sort();
+    const text = readFileSync(new URL(`../src/${name}.d.ts`, import.meta.url), 'utf8');
+    const declared = [...new Set([...text.matchAll(/^export (?:function|const|class) (\w+)/gm)].map((m) => m[1]))].sort();
+    assert.deepEqual(declared, real, `${name}.d.ts`);
+  }
 });

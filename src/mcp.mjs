@@ -1,19 +1,22 @@
-// Zero-dependency MCP server: JSON-RPC 2.0 over stdio (newline-delimited), protocol 2024-11-05.
+// Zero-dependency MCP server: JSON-RPC 2.0 over stdio (newline-delimited).
+// Speaks the handshake revisions 2024-11-05 to 2025-11-25 (tools only, no batching).
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { realpathSync } from 'node:fs';
 import {
   VERSION, getElevation, elevationProfile, terrainSlope, lineOfSight,
-  listLandmarks, nearestLandmarks, loadSources, toNumber, LANDMARK_KINDS, TileCache, MAX_ZOOM,
+  listLandmarks, nearestLandmarks, listSightlineRoutes, loadSources, toNumber, LANDMARK_KINDS, TileCache, MAX_ZOOM,
 } from './index.mjs';
 
-export const PROTOCOL_VERSION = '2024-11-05';
+/** Revisions this server speaks, newest first. A client that asks for another one is offered the newest. */
+export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+export const PROTOCOL_VERSION = PROTOCOL_VERSIONS[0];
 
 const latP = { type: 'number', minimum: -90, maximum: 90 };
 const lngP = { type: 'number', minimum: -180, maximum: 180 };
 const pointP = { type: 'object', properties: { lat: latP, lng: lngP }, required: ['lat', 'lng'] };
 const liveP = { type: 'boolean', default: false, description: 'Decode live AWS Terrain Tiles (needs network); default uses the bundled offline 1° grid' };
-const zoomP = { type: 'integer', minimum: 0, maximum: MAX_ZOOM, default: 12, description: 'Tile zoom for live lookups (≈38 m/px at z12)' };
+const zoomP = { type: 'integer', minimum: 0, maximum: MAX_ZOOM, default: 12, description: 'Tile zoom for live lookups (≈38 m/px at z12 on the equator); long paths use a coarser zoom' };
 
 export const TOOLS = [
   {
@@ -61,18 +64,23 @@ export const TOOLS = [
     },
   },
   {
+    name: 'list_sightline_routes',
+    description: 'Bundled example sightlines (observer, target, heights in metres, English and German labels) to try with check_line_of_sight.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
     name: 'list_elevation_sources',
     description: 'List elevation data sources (AWS Terrain Tiles Terrarium, SRTM, GMTED2010, ETOPO1), licenses, attribution, and allowed upstream hosts.',
     inputSchema: { type: 'object', properties: {} },
   },
-];
+].map((t) => ({ ...t, annotations: { readOnlyHint: true, openWorldHint: t.name.startsWith('list_') ? false : true } })); // nothing here changes anything; live lookups reach AWS
 
 const capSamples = (v, d) => Math.min(512, toNumber(v ?? d)); // NaN is rejected by the library
 
 export function createHandler({ fetchImpl, cache = new TileCache() } = {}) {
   const text = (obj, isError = false) => ({ content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }], ...(isError ? { isError: true } : {}) });
   const callTool = async (name, a) => {
-    if (typeof a !== 'object' || Array.isArray(a)) return text({ error: 'arguments must be an object' }, true);
+    if (a === null || typeof a !== 'object' || Array.isArray(a)) return text({ error: 'arguments must be an object' }, true);
     const o = { live: a.live === true, zoom: a.zoom, fetchImpl, cache };
     try {
       switch (name) {
@@ -92,12 +100,14 @@ export function createHandler({ fetchImpl, cache = new TileCache() } = {}) {
           return text(r);
         }
         case 'list_landmarks': {
-          const limit = Math.max(1, Math.min(500, Number(a.limit) || 50));
-          const items = (a.lat !== undefined && a.lng !== undefined)
+          const limit = a.limit ?? 50;
+          if ((a.lat === undefined) !== (a.lng === undefined)) return text({ error: 'lat and lng must be given together' }, true);
+          const items = a.lat !== undefined
             ? nearestLandmarks(a.lat, a.lng, { limit })
             : listLandmarks({ q: a.q ?? '', kind: a.kind, country: a.country, limit });
           return text({ count: items.length, landmarks: items });
         }
+        case 'list_sightline_routes': { const routes = listSightlineRoutes(); return text({ count: routes.length, routes }); }
         case 'list_elevation_sources':
           return text(loadSources());
         default: return null;
@@ -113,7 +123,7 @@ export function createHandler({ fetchImpl, cache = new TileCache() } = {}) {
     const ok = (result) => (isNote ? null : { jsonrpc: '2.0', id: msg.id, result });
     const fail = (code, message) => (isNote ? null : { jsonrpc: '2.0', id: msg.id, error: { code, message } });
     switch (msg.method) {
-      case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'open-elevation-terrain', version: VERSION } });
+      case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSIONS.includes(msg.params?.protocolVersion) ? msg.params.protocolVersion : PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'open-elevation-terrain', version: VERSION } });
       case 'ping': return ok({});
       case 'tools/list': return ok({ tools: TOOLS });
       case 'tools/call': {
