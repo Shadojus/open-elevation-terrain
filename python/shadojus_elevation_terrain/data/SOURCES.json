@@ -16,8 +16,9 @@
         0,
         15
       ],
-      "license": "Mixed open licences; attribution required (see https://github.com/tilezen/joerd/blob/master/docs/attribution.md)",
-      "attribution": "Terrain Tiles: Mapzen / AWS Open Data. Contains SRTM (NASA/USGS), GMTED2010 (USGS/NGA), ETOPO1 (NOAA NCEI), NED/3DEP (USGS), ETOPO/GEBCO bathymetry, EU-DEM (Copernicus), Canada CDEM, Mexico INEGI, Australia DEM (Geoscience Australia), Norway Kartverket, UK LiDAR (Environment Agency) — per the Tilezen joerd attribution list.",
+      "license": "Licence depends on the source dataset. Public domain (US Government work): 3DEP/NED, SRTM, GMTED2010, ETOPO1. CC BY 4.0: Geoscience Australia, Kartverket (Norway), ArcticDEM. CC BY 3.0 AT: data.gv.at (Austria). CC BY 3.0 NZ: LINZ (New Zealand). Open Government Licence - Canada: CDEM. Open Government Licence v3.0 (UK): Environment Agency LiDAR. INEGI free-use terms: Mexico. Copernicus full, open and free access (Regulation (EU) No 1159/2013): EU-DEM",
+      "licenseUrl": "https://github.com/tilezen/joerd/blob/master/docs/attribution.md",
+      "attribution": "Terrain Tiles: Mapzen / AWS Open Data. 3DEP (formerly NED), SRTM and GMTED2010 data courtesy of the U.S. Geological Survey; ETOPO1: U.S. National Oceanic and Atmospheric Administration; ArcticDEM: created from DigitalGlobe, Inc., imagery and funded under National Science Foundation awards 1043681, 1559691, and 1542736; Australia: © Commonwealth of Australia (Geoscience Australia) 2017; Austria: © offene Daten Österreichs – Digitales Geländemodell (DGM) Österreich; Canada: contains information licensed under the Open Government Licence – Canada; Europe: produced using Copernicus data and information funded by the European Union - EU-DEM layers; Mexico: INEGI, Continental relief, 2016; New Zealand: Copyright 2011 Crown copyright (c) Land Information New Zealand and the New Zealand Government (All rights reserved); Norway: © Kartverket; United Kingdom: © Environment Agency copyright and/or database right 2015. All rights reserved.",
       "auth": "none"
     },
     {
