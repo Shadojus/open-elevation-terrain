@@ -610,6 +610,19 @@ class TestCLI(unittest.TestCase):
         self.assertIn("Elevation:", res.stdout)
         self.assertIn("3602.1 m", res.stdout)
 
+    def test_cli_southern_hemisphere_comma_coords(self):
+        res_el = self._run_cli("elevation", "-32.6531,-70.0109", "--json")
+        self.assertEqual(res_el.returncode, 0, res_el.stderr)
+        self.assertEqual(json.loads(res_el.stdout)["lat"], -32.6531)
+
+        res_los = self._run_cli("los", "-32.6531,-70.0109", "-33.0472,-71.6127", "--obs-height", "2", "--target-height", "20", "--json")
+        self.assertEqual(res_los.returncode, 0, res_los.stderr)
+        self.assertIn("visible", json.loads(res_los.stdout))
+
+        res_near = self._run_cli("landmarks", "--near", "-33.8592,151.2047", "--limit", "1", "--json")
+        self.assertEqual(res_near.returncode, 0, res_near.stderr)
+        self.assertEqual(json.loads(res_near.stdout)[0]["id"], "sydney")
+
 
 if __name__ == "__main__":
     unittest.main()

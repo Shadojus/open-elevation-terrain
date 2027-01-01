@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from typing import List, Optional, Tuple
 
@@ -121,13 +122,31 @@ def _source(res: dict) -> str:
     return text
 
 
+_NEG_COORD_PAIR_RE = re.compile(r"^(-(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))$")
+_TEXT_FLAGS = frozenset({"-q", "--query", "--id", "--country", "--kind"})
+
+
+def _normalize_argv(argv: Optional[List[str]]) -> List[str]:
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    out: List[str] = []
+    prev = ""
+    for tok in tokens:
+        m = None if prev in _TEXT_FLAGS else _NEG_COORD_PAIR_RE.match(tok.strip())
+        if m:
+            out.extend((m.group(1), m.group(2)))
+        else:
+            out.append(tok)
+        prev = tok
+    return out
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     # Names and labels are not ASCII; a pipe on Windows would otherwise use the legacy code page.
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_normalize_argv(argv))
 
     if not args.command:
         parser.print_help()
